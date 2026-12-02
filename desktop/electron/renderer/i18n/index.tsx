@@ -51,6 +51,17 @@ export function hasTranslation(key: string): boolean {
   return resolveKey(DICTS.en, key) !== key || resolveKey(DICTS.zh, key) !== key;
 }
 
+/** Non-React translation for callers outside the provider tree (e.g. the plugin
+ *  host's confirm dialogs). Resolves the stored/system language the same way
+ *  the provider does on first mount. */
+export function translate(key: string, vars?: Record<string, string | number>): string {
+  let text = resolveKey(DICTS[detectSystemLang()], key);
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) text = text.split(`{${k}}`).join(String(v));
+  }
+  return text;
+}
+
 export function I18nProvider({ children }: { children: React.ReactNode }) {
   const [lang, setLangRaw] = useState<Lang>(detectSystemLang);
 

@@ -58,6 +58,7 @@ tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 sha2 = "0.10"
 base64 = "0.22"
+ed25519-dalek = "2"
 sha1 = "0.10"
 portable-pty = "0.9"
 zstd = "0.13"

@@ -65,6 +65,9 @@ files:
   # icons installed by the deb only cover the Applications menu entry).
   - assets/icon.png
   - renderer/**/*
+  # WI-260: shared plugin SDK served at starriver-plugin://__host__/bridge.js.
+  # main.ts resolves it from __dirname/plugin-sdk, so it must ship in the asar.
+  - plugin-sdk/**/*
 # The NAPI native module ships into resources/ on every platform
 # (macOS: Contents/Resources, win/linux: resources/ next to the binary), so
 # main.js can require(process.resourcesPath/starriver_desktop.node) uniformly.

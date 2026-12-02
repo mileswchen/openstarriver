@@ -32,6 +32,7 @@ const UI_SURFACE = [
   'setSkillAlwaysOn', 'listSkillUsage', 'compactSession',
   'sessionUsage', 'workspaceDiff', 'initProjectAgents', 'exportSession',
   'listPlugins', 'installPlugin', 'uninstallPlugin', 'listModelProviders',
+  'marketplaceAdd', 'marketplaceList', 'marketplaceRemove', 'marketplaceInstall',
   'listModels', 'removeModel',
   'addModel', 'listAgentModelBindings',
   'setAgentActiveModel', 'listSessions', 'getSessionMessages',
@@ -73,6 +74,13 @@ describe('LEGACY_METHODS', () => {
       temperature: 0.3, apiFormat: 'openai', reasoningEffort: 'low',
       modelLabel: 'CN', supportsVision: true,
     });
+  });
+
+  it('maps marketplace calls (WI-264): add(url) / remove(name) / install(marketplace, plugin)', () => {
+    expect(LEGACY_METHODS.marketplaceAdd.params!(['https://x/y.git'])).toEqual({ url: 'https://x/y.git' });
+    expect(LEGACY_METHODS.marketplaceRemove.params!(['m'])).toEqual({ name: 'm' });
+    expect(LEGACY_METHODS.marketplaceInstall.params!(['m', 'p'])).toEqual({ marketplace: 'm', plugin: 'p' });
+    expect(LEGACY_METHODS.marketplaceList.params).toBeUndefined();
   });
 
   it('maps JSON-string args for mcp / scheduled / review / attachments', () => {

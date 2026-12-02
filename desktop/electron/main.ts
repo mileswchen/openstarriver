@@ -8,6 +8,9 @@ import * as http from 'http';
 import { DaemonClient, daemonInvoke, PROTOCOL_VERSION, stopDaemonAndCleanup } from './daemon';
 import { acquireSingleInstanceLock } from './single-instance';
 import { fetchProviderModels } from './providerProbe';
+import { EngineGate, engineCsp, proxyEngineRequest, readLocalEngine, resolveEngineTarget } from './engineProxy';
+import { EngineLifecycle } from './engineLifecycle';
+import { classifyOpenTarget } from './openTarget';
 
 // STARRIVER_USER_DATA: isolate a second instance BEFORE the single-instance
 // lock is taken (electron's appData follows the real macOS home, not $HOME,
@@ -58,6 +61,13 @@ protocol.registerSchemesAsPrivileged([
     scheme: 'starriver-plugin',
     privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false },
   },
+  // WI-255: local-engine reverse proxy (manifest-declared loopback engines).
+  // `stream: true` is what lets video responses flow chunk-by-chunk and Range
+  // requests seek — verified by the S0 spike on Electron 28.3.3.
+  {
+    scheme: 'starriver-engine',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false, stream: true },
+  },
 ]);
 
 function mimeFor(file: string): string {
@@ -77,13 +87,34 @@ function mimeFor(file: string): string {
 }
 
 const PLUGIN_UI_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+  "default-src 'none'; script-src 'self' starriver-plugin://__host__; style-src 'self' 'unsafe-inline'; " +
   "img-src 'self' data:; font-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
 
 function registerPluginProtocol(): void {
   const pluginRoot = path.join(os.homedir(), '.starriver', 'plugins');
+  // WI-260: the host serves the shared plugin SDK (bridge.js) from a reserved
+  // `__host__` origin so upgrades ship with the host. script-src allowlists this
+  // origin (see PLUGIN_UI_CSP); the asset dir is read-only and traversal-guarded.
+  const sdkRoot = path.join(__dirname, 'plugin-sdk');
   protocol.handle('starriver-plugin', (request) => {
     const url = new URL(request.url);
+    if (url.hostname === '__host__') {
+      const rel = decodeURIComponent(url.pathname);
+      const resolved = path.normalize(path.join(sdkRoot, rel));
+      if (!resolved.startsWith(sdkRoot + path.sep)) {
+        return new Response('forbidden', { status: 403 });
+      }
+      if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+        return new Response('not found', { status: 404 });
+      }
+      return new Response(fs.readFileSync(resolved), {
+        headers: {
+          'Content-Type': mimeFor(resolved),
+          'Content-Security-Policy': PLUGIN_UI_CSP,
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
     // WHATWG URL lowercases the host, but plugin directories keep the
     // manifest's case — on case-sensitive filesystems a case-faithful lookup
     // 404s. Match the directory case-insensitively instead.
@@ -111,10 +142,75 @@ function registerPluginProtocol(): void {
     return new Response(fs.readFileSync(resolved), {
       headers: {
         'Content-Type': mimeFor(resolved),
-        'Content-Security-Policy': PLUGIN_UI_CSP,
+        // WI-255: only plugins that declare ui.localEngine get the engine
+        // scheme opened (connect/img/media); every other plugin's CSP is
+        // byte-identical to PLUGIN_UI_CSP (locked by engineProxy tests).
+        'Content-Security-Policy': engineCsp(PLUGIN_UI_CSP, readLocalEngine(pluginRoot, name)),
         'Cache-Control': 'no-store',
       },
     });
+  });
+}
+
+// WI-255: the engine channel's kill switch is the SAME per-plugin switch that
+// governs proxyFetch (host PluginNetGuard, queried via pluginTask.netPolicy,
+// 5s cache, fail-closed when the host is unreachable). Works in both modes:
+// daemon → invokeRaw; embedded → the NAPI runtime.invoke.
+const engineGate = new EngineGate(async (plugin) => {
+  const request = { id: `engine-gate-${Date.now()}`, method: 'pluginTask.netPolicy', params: { plugin } };
+  let response: any;
+  if (DAEMON_MODE && daemon) {
+    response = await daemon.invokeRaw(request);
+  } else if (runtime?.invoke) {
+    const raw = await runtime.invoke(JSON.stringify(request), () => {});
+    response = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } else {
+    throw new Error('host not ready');
+  }
+  if (response?.error) throw new Error(response.error.message ?? 'netPolicy query failed');
+  return response?.result?.enabled === true;
+});
+
+// WI-255 S2: engine lifecycle (status / two-phase start / stop) over the same
+// manifest + kill switch as the proxy. Renderer-only IPC: a plugin frame never
+// reaches ipcRenderer — it goes through pluginHost.tsx (permission gate + the
+// startCommand confirm), which is the only caller of these channels.
+const engineLifecycle = new EngineLifecycle(path.join(os.homedir(), '.starriver', 'plugins'), engineGate);
+
+function registerEngineIpc(): void {
+  ipcMain.handle('engine:status', (_e, plugin: string) => engineLifecycle.status(String(plugin ?? '')));
+  ipcMain.handle('engine:startCommand', (_e, plugin: string) => engineLifecycle.startCommand(String(plugin ?? '')));
+  ipcMain.handle('engine:start', async (_e, plugin: string, confirmedCommand: string) =>
+    engineLifecycle.start(String(plugin ?? ''), String(confirmedCommand ?? '')));
+  ipcMain.handle('engine:stop', (_e, plugin: string) => engineLifecycle.stop(String(plugin ?? '')));
+  ipcMain.handle('plugin:openExternal', async (_e, args: { plugin?: string; url?: string; path?: string }) => {
+    const target = classifyOpenTarget(args);
+    if (target.kind === 'invalid') return { ok: false, code: 'INVALID_TARGET', error: target.reason };
+    console.log(`[shell] plugin=${args?.plugin ?? '?'} open ${target.kind}=${target.kind === 'url' ? target.url : target.path}`);
+    if (target.kind === 'url') {
+      await shell.openExternal(target.url);
+      return { ok: true };
+    }
+    const error = await shell.openPath(target.path);
+    return error ? { ok: false, code: 'OPEN_FAILED', error } : { ok: true };
+  });
+}
+
+function registerEngineProtocol(): void {
+  const pluginRoot = path.join(os.homedir(), '.starriver', 'plugins');
+  protocol.handle('starriver-engine', async (request) => {
+    const url = new URL(request.url);
+    const target = resolveEngineTarget(pluginRoot, url.hostname);
+    if (!target.ok) {
+      const status = target.code === 'ENGINE_BAD_NAME' ? 400 : 403;
+      return new Response(target.code, { status });
+    }
+    if (!(await engineGate.allowed(target.name))) {
+      return new Response('ENGINE_DISABLED', { status: 403 });
+    }
+    // Target is ALWAYS 127.0.0.1:<manifest port> — the URL carries only
+    // path/query, so a frame cannot aim the proxy at another host/service.
+    return proxyEngineRequest(request, target.port, (line) => console.log(`[engine] ${line}`));
   });
 }
 
@@ -177,6 +273,8 @@ app.whenReady().then(async () => {
   // windows/backend there (the primary already owns the daemon and the DBs).
   if (!isPrimaryInstance) return;
   registerPluginProtocol();
+  registerEngineProtocol();
+  registerEngineIpc();
 
   // Custom titlebar window controls
   // Directory picker
@@ -574,6 +672,8 @@ app.whenReady().then(async () => {
   }
 
   app.on('before-quit', (event) => {
+    // Managed engines die with the app (whole process group) — never orphaned.
+    engineLifecycle.dispose();
     if (quitting || !readQuitStopsDaemon()) return;
     quitting = true;
     event.preventDefault();

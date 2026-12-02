@@ -253,13 +253,6 @@
     "terminalsColStarted": "started",
     "terminalsColElapsed": "elapsed",
     "terminalsColStatus": "status",
-    "terminalDone": "done",
-    "terminalsShellLabel": "shell command",
-    "terminalsColCommand": "command",
-    "terminalsColSession": "session",
-    "terminalsColStarted": "started",
-    "terminalsColElapsed": "elapsed",
-    "terminalsColStatus": "status",
     "terminalPurposeServer": "Dev server",
     "terminalPurposeWatch": "Watcher",
     "terminalPurposeRepl": "Interactive REPL",
@@ -419,11 +412,51 @@
     "uninstall": "Uninstall",
     "sourceUrl": "Source URL",
     "noPlugins": "No plugins installed.",
-    "installedAt": "Installed"
+    "installedAt": "Installed",
+    "update": "Update",
+    "updateConfirm": "Update plugin \"{name}\"?\n\n{summary}",
+    "updateFiles": "{count} file change(s):",
+    "upToDate": "Plugin is up to date ({sha}).",
+    "engine": {
+      "startConfirm": "Start the local engine of plugin \"{name}\"?\n\nIt will run: {command}"
+    },
+    "marketplace": {
+      "title": "Plugin marketplaces",
+      "hint": "A marketplace is a git repository with a marketplace.json index at its root. Add one to browse and install its plugins (locked to the index SHA); adding an existing name refreshes it.",
+      "add": "Add marketplace",
+      "urlPlaceholder": "Marketplace git URL, e.g. https://github.com/you/plugins.git",
+      "empty": "No marketplaces added yet.",
+      "count": "{count} plugin(s)",
+      "refresh": "Refresh",
+      "remove": "Remove",
+      "removeConfirm": "Remove marketplace \"{name}\"? Only the index and cache are deleted; installed plugins stay.",
+      "install": "Install",
+      "installed": "Installed",
+      "installConfirm": "Install plugin \"{name}\" from the marketplace?\n\nSource: {where}\nLocked to: {sha}",
+      "missing": "The marketplace cache is gone — add the marketplace again to refresh.",
+      "updateAvailable": "Update available",
+      "update": "Update"
+    },
+    "sigUnsigned": "Unsigned",
+    "sigTrusted": "Signed · trusted",
+    "sigUntrusted": "Signed · untrusted key",
+    "installConfirm": "Install plugin \"{name}\"?\n\nSignature: {sig}",
+    "updateSigLine": "Signature: {sig}",
+    "trustTitle": "Trusted signing keys",
+    "trustHint": "Import a publisher's ed25519 public key (base64) to trust plugins they sign. Unsigned plugins still install.",
+    "trustEmpty": "No trusted keys yet.",
+    "trustRemove": "Remove",
+    "trustImport": "Import",
+    "trustKeyPlaceholder": "Public key (base64)",
+    "trustLabelPlaceholder": "Label (optional)"
   },
   "pluginTabs": {
-    "starpaper": { "workbench": "Paper Workbench" },
-    "xhs-seeding": { "workbench": "Seeding Workbench" }
+    "starpaper": {
+      "workbench": "Paper Workbench"
+    },
+    "xhs-seeding": {
+      "workbench": "Seeding Workbench"
+    }
   },
   "settings": {
     "title": "Settings",
@@ -486,6 +519,12 @@
     "noProviders": "No provider routes configured — add one in the Models tab.",
     "providerModels": "{count} model(s)",
     "pluginsHint": "Installed plugin inventory — contributions and permissions. Install and market management live in the Plugins tab.",
+    "keepAliveCap": "Tab keep-alive limit",
+    "keepAliveCapHint": "How many plugin tabs stay mounted when you switch away (0–10, default 3). 0 turns keep-alive off — switching away unmounts immediately. Leave blank to reset to the default.",
+    "keepAliveCapSaved": "Saved — effective immediately",
+    "marketplaceTtl": "Marketplace refresh interval (hours)",
+    "marketplaceTtlHint": "Auto-refresh a marketplace index when it is older than this many hours (default 24). 0 turns auto-refresh off; manual refresh still works. Leave blank to reset to the default.",
+    "marketplaceTtlSaved": "Saved — effective immediately",
     "skillsCount": "{count} skill(s)",
     "uiTabs": "UI tabs",
     "permissions": "Permissions",

@@ -2726,3 +2726,10 @@ button[data-tip]:hover::after,
   display: flex; align-items: center; justify-content: center; cursor: zoom-out; z-index: 10;
 }
 .lan-chat-imgzoom img { max-width: 92%; max-height: 92%; border-radius: 8px; }
+
+/* WI-263: plugin inline widgets (conversation tool rows) + plugin tab keep-alive. */
+.plugin-inline-widget {
+  margin: 6px 0; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  overflow: hidden; background: var(--bg);
+}
+.plugin-keepalive, .plugin-keepalive-active { height: 100%; }

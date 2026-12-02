@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo, useContext, createContext, memo } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo, useContext, createContext, memo, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider, useI18n } from './i18n';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
@@ -21,8 +21,8 @@ import {
   DEFAULT_LIGHT,
   type CodeTokenKey,
 } from './contrib/codePalette';
-import { syncPluginTabs } from './contrib/pluginHost';
-import { registerConversationNode, renderToolNode } from './contrib/conversationNodes';
+import { syncPluginTabs, PluginTabKeepAlive, setKeepAliveCap, PLUGIN_KEEPALIVE_CAP } from './contrib/pluginHost';
+import { registerConversationNode, renderToolNode, subscribeConversationNodes, conversationNodesVersion } from './contrib/conversationNodes';
 import { CompactionRow } from './contrib/CompactionRow';
 import {
   DEFAULT_UI_LOCK_SCHEDULE, LOCK_TICK_MS, UI_LOCK_APPLY_EVENT,
@@ -40,6 +40,10 @@ interface Message {
   content: string;
   streaming?: boolean;
   toolName?: string;
+  /** WI-266: uncapped raw tool-call arguments JSON (the 🔧 label truncates at
+   *  2000 chars via toolArgsJson); feeds the conversation-node registry so live
+   *  Chat renders the same detail nodes as trajectory replay. */
+  toolInput?: string;
   durationMsTool?: number;
   seq?: number;
   isSubagent?: boolean;
@@ -1334,45 +1338,7 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
     return () => { stale = true; };
   }, [sessionId]);
 
-  type TrajRow = TraceEntry & { key: string; kind: TraceEntry['kind']; merged?: boolean };
-  const turns = useMemo(() => {
-    const turns: { key: string; rows: TrajRow[]; hasUser: boolean }[] = [];
-    let n = 0;
-    let cur: { key: string; rows: TrajRow[] } | null = null;
-    const list = archive?.entries ?? [];
-    const carry = (e: TraceEntry, idx: number): TrajRow => ({ ...e, key: `e${idx}` });
-    for (let i = 0; i < list.length; i++) {
-      const e = list[i];
-      if (e.kind === 'user') {
-        cur = { key: `turn-${n++}`, rows: [], hasUser: true };
-        turns.push(cur);
-      } else if (!cur) {
-        // Preamble group (SYSTEM/CONTEXT before the first user message):
-        // carries no Turn label — it is session preface, not a turn.
-        cur = { key: `preamble`, rows: [], hasUser: false };
-        turns.push(cur);
-      }
-      if (e.kind === 'tool_use') {
-        const next = list[i + 1];
-        const merged = next && next.kind === 'tool_result';
-        const mergedOk = merged ? next.toolOk : null;
-        const mergedOut = merged ? next.toolOutput : null;
-        cur.rows.push({
-          ...carry(e), key: `e${i}`, kind: 'tool', merged,
-          toolName: e.toolName || 'tool',
-          toolInput: e.toolInput,
-          toolOutput: mergedOut != null ? mergedOut : e.toolOutput ?? null,
-          toolOk: merged ? mergedOk : e.toolOk ?? null,
-        });
-        if (merged) i++;
-      } else if (e.kind === 'tool_result') {
-        cur.rows.push({ ...carry(e, i), kind: 'tool', toolName: 'tool' });
-      } else {
-        cur.rows.push({ ...carry(e, i) });
-      }
-    }
-    return turns;
-  }, [archive]);
+  const turns = useMemo(() => groupTrajTurns(archive?.entries ?? []), [archive]);
 
  // ── Ledger-mode instrumentation state (toolbar parity) ──
   const [collapsedTurns, setCollapsedTurns] = useState<Set<string>>(new Set());
@@ -1710,6 +1676,9 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
                       input: row.toolInput,
                       output: row.toolOutput,
                       ok: row.toolOk,
+                      meta: row.meta,
+                      sessionId,
+                      surface: 'replay',
                     });
                     return node ?? (
                       <>
@@ -1872,7 +1841,11 @@ registerConversationNode({
   owner: 'builtin',
   id: 'todo_write-card',
   toolName: 'todo_write',
-  render: ({ output }) => {
+  // WI-266: live Chat already surfaces the latest todo state in the session-global
+  // todo widget; rendering the per-row card too would duplicate it (and break
+  // single-match queries). The card is the trajectory-replay surface only.
+  render: ({ output, surface }) => {
+    if (surface === 'live') return null;
     const todo = parseTodoState(output);
     return todo ? <TodoCard todo={todo} /> : null;
   },
@@ -3632,6 +3605,10 @@ interface PluginEntry {
    *  for the legacy market view. */
   sourceUrl?: string;
   installedAt?: string;
+  /** WI-261: resolved git commit (null for local sources / legacy entries). */
+  resolvedSha?: string | null;
+  /** WI-268: manifest signature status (unsigned / signed-trusted / signed-untrusted). */
+  signatureStatus?: 'unsigned' | 'signed-trusted' | 'signed-untrusted' | null;
   ui?: {
     tabs?: { id: string; title: string }[];
     permissions?: string[];
@@ -3640,6 +3617,49 @@ interface PluginEntry {
      *  host re-validates every proxied request against this grant. */
     net?: { allow?: string[] } | null;
   } | null;
+}
+
+/** WI-264: one plugin as listed by a marketplace (wire: plugins.marketplaceList). */
+export interface MarketplacePluginListing {
+  name: string;
+  description: string;
+  /** `./subdir` inside the marketplace repo, or an absolute git URL. */
+  source: string;
+  version?: string;
+  sha?: string | null;
+  sourceKind: 'subdir' | 'git';
+  installed: boolean;
+  installedSha?: string | null;
+  /** WI-269: installed but behind the index pin → an update is available. */
+  updateAvailable?: boolean;
+}
+
+/** WI-264: one added marketplace (git repo with marketplace.json). */
+export interface MarketplaceListing {
+  name: string;
+  sourceUrl: string;
+  resolvedSha: string;
+  addedAt?: string;
+  /** WI-269: epoch secs of the last index refresh (TTL baseline). */
+  lastRefreshAt?: string;
+  description: string;
+  /** Cached clone is gone — add the source again to refresh. */
+  missing?: boolean;
+  pluginCount: number;
+  plugins: MarketplacePluginListing[];
+}
+
+/** WI-255 S2: local-engine lifecycle state (main-process `engine:status`). */
+export interface PluginEngineStatus {
+  declared: boolean;
+  running: boolean;
+  managed: boolean;
+  pid?: number;
+  startedAt?: string;
+  port?: number;
+  healthPath?: string;
+  startCommand?: string;
+  healthStatus?: number;
 }
 
 interface ModelProvider {
@@ -3755,6 +3775,60 @@ interface TraceEntry {
   model?: string | null;
   durationMs?: number | null;
   ttftMs?: number | null;
+  /** WI-263: tool presentation meta (forward-compatible — the host trace does not
+   *  persist meta yet; plugin-declared widget nodes replay from toolInput alone). */
+  meta?: unknown;
+}
+
+/** WI-265: one trajectory row (a trace entry + positional key; merged tool rows
+ *  carry the result side's output/ok/meta). Exported for the grouping tests. */
+export type TrajRow = TraceEntry & { key: string; kind: TraceEntry['kind']; merged?: boolean };
+export type TrajTurn = { key: string; rows: TrajRow[]; hasUser: boolean };
+
+/** Group archive entries into turns: each user entry opens a turn; a tool_use
+ *  immediately followed by its tool_result folds into ONE merged row carrying
+ *  the result's output/ok and (WI-265) its presentation meta, so replay renders
+ *  `meta.ui` widgets exactly like the live path. Pure — unit-tested directly. */
+export function groupTrajTurns(list: TraceEntry[]): TrajTurn[] {
+  const turns: TrajTurn[] = [];
+  let n = 0;
+  let cur: TrajTurn | null = null;
+  const carry = (e: TraceEntry, idx: number): TrajRow => ({ ...e, key: `e${idx}` });
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (e.kind === 'user') {
+      cur = { key: `turn-${n++}`, rows: [], hasUser: true };
+      turns.push(cur);
+    } else if (!cur) {
+      // Preamble group (SYSTEM/CONTEXT before the first user message):
+      // carries no Turn label — it is session preface, not a turn.
+      cur = { key: `preamble`, rows: [], hasUser: false };
+      turns.push(cur);
+    }
+    if (e.kind === 'tool_use') {
+      const next = list[i + 1];
+      const merged = next && next.kind === 'tool_result';
+      const mergedOk = merged ? next.toolOk : null;
+      const mergedOut = merged ? next.toolOutput : null;
+      cur.rows.push({
+        ...carry(e), key: `e${i}`, kind: 'tool', merged,
+        toolName: e.toolName || 'tool',
+        toolInput: e.toolInput,
+        toolOutput: mergedOut != null ? mergedOut : e.toolOutput ?? null,
+        toolOk: merged ? mergedOk : e.toolOk ?? null,
+        // WI-265: presentation meta lives on the tool_result entry — carry it
+        // onto the merged row so replay renders meta.ui widgets like live.
+        meta: merged ? (next.meta ?? e.meta) : e.meta,
+      });
+      if (merged) i++;
+    } else if (e.kind === 'tool_result') {
+      cur.rows.push({ ...carry(e, i), kind: 'tool', toolName: 'tool' });
+    } else {
+      cur.rows.push({ ...carry(e, i) });
+    }
+  }
+  
+  return turns;
 }
 
 interface WorktreeStatus {
@@ -3989,10 +4063,28 @@ interface StarriverBridge {
   listSkillUsage(limit?: number): Promise<SkillUsageRecord[]>;
   compactSession(sessionId: string, keepRecent?: number): Promise<{ before: number; after: number }>;
   listPlugins(): Promise<PluginEntry[]>;
-  installPlugin(sourceUrl: string): Promise<PluginEntry>;
+  installPlugin(sourceUrl: string, dryRun?: boolean): Promise<PluginEntry>;
   uninstallPlugin(name: string): Promise<PluginEntry[]>;
+  /** WI-268: trusted plugin signing keys (explicit user trust store). */
+  pluginTrustList(): Promise<{ publicKey: string; label?: string | null; addedAt?: string }[]>;
+  pluginTrustAdd(publicKey: string, label?: string): Promise<{ publicKey: string; label?: string | null; addedAt?: string }[]>;
+  pluginTrustRemove(publicKey: string): Promise<{ publicKey: string; label?: string | null; addedAt?: string }[]>;
+  /** WI-261: dryRun=true previews the change summary without applying. */
+  updatePlugin(name: string, dryRun?: boolean): Promise<{
+    plugin: PluginEntry;
+    oldSha?: string | null;
+    newSha?: string | null;
+    changes: { path: string; kind: string }[];
+  }>;
   /** WI-252: read / flip a plugin's network kill switch (enabled omitted = read). */
   pluginNetPolicy?(plugin: string, enabled?: boolean): Promise<{ plugin: string; enabled: boolean }>;
+  /** WI-264: plugin marketplaces — add (same name = refresh) / list (cached, offline) / remove / install (SHA-locked). */
+  marketplaceAdd(url: string): Promise<MarketplaceListing>;
+  marketplaceList(): Promise<MarketplaceListing[]>;
+  marketplaceRemove(name: string): Promise<MarketplaceListing[]>;
+  marketplaceInstall(marketplace: string, plugin: string): Promise<PluginEntry>;
+  /** WI-269: refresh one marketplace's cached index from HEAD (fail-soft offline). */
+  marketplaceRefresh(name: string): Promise<MarketplaceListing>;
   listModelProviders(): Promise<ModelProvider[]>;
   marketList(): Promise<any[]>;
   // New model registry methods
@@ -4071,6 +4163,12 @@ interface StarriverBridge {
   openFile?(path: string, command?: string): Promise<{ ok: boolean; error?: string }>;
   /** Models page "open config file": open ~/.starriver/settings.yaml in the system editor. */
   openModelsConfig?(): Promise<{ ok: boolean; error?: string }>;
+  /** WI-255 S2/S3: plugin local-engine lifecycle + shell.openExternal (plugin host only). */
+  engineStatus?(plugin: string): Promise<PluginEngineStatus>;
+  engineStartCommand?(plugin: string): Promise<{ ok: true; command: string } | { ok: false; code: string; message: string }>;
+  engineStart?(plugin: string, confirmedCommand: string): Promise<PluginEngineStatus>;
+  engineStop?(plugin: string): Promise<PluginEngineStatus>;
+  pluginOpenExternal?(args: { plugin: string; url?: string; path?: string }): Promise<{ ok: boolean; code?: string; error?: string }>;
   /** Settings page: whether to also stop background services on exit (desktop-prefs.json, owned by the main process). */
   getQuitStopsDaemon?(): Promise<boolean>;
   setQuitStopsDaemon?(value: boolean): Promise<boolean>;
@@ -4344,6 +4442,191 @@ function CreateSkillModal({ onClose, onSaved, initial }: {
 
 /* ─── PluginsTab ─── */
 
+/** WI-267: plugin tab keep-alive cap (Plugins → Installed). Persists
+ *  plugins.keep_alive_cap through the settings channel and drives the live
+ *  keep-alive container immediately on save. 0 = off (unmount on switch away);
+ *  blank clears the override back to the default (3). */
+export function PluginKeepAliveSetting() {
+  const { t } = useI18n();
+  const [raw, setRaw] = useState(String(PLUGIN_KEEPALIVE_CAP));
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    Promise.resolve(window.starriver.getSettings?.())
+      .then((s: any) => { const v = s?.plugins?.keep_alive_cap; setRaw(v == null ? String(PLUGIN_KEEPALIVE_CAP) : String(v)); })
+      .catch(() => {});
+  }, []);
+  const save = () => {
+    const trimmed = raw.trim();
+    let value: number | null;
+    if (!trimmed) {
+      value = null; // clear the override → host default → renderer falls back to 3
+    } else {
+      const n = Number(trimmed);
+      if (!Number.isInteger(n) || n < 0 || n > 10) {
+        setStatus('error'); setMessage(t('settings.invalidNumber')); return;
+      }
+      value = n;
+    }
+    setStatus('saving'); setMessage('');
+    Promise.resolve(window.starriver.updateSettings?.({ plugins: { keep_alive_cap: value } }))
+      .then(() => { setKeepAliveCap(value ?? PLUGIN_KEEPALIVE_CAP); setStatus('saved'); })
+      .catch((e: any) => { setStatus('error'); setMessage(String(e?.message || e)); });
+  };
+  return (
+    <div style={{ marginBottom: 12, padding: '10px 12px', borderRadius: 6, background: 'var(--bg-soft)', border: '1px solid var(--border)' }}>
+      <SettingsField label={t('settings.keepAliveCap')} hint={t('settings.keepAliveCapHint')}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <input type="text" inputMode="numeric" value={raw} data-testid="keepalive-cap-input"
+            aria-label={t('settings.keepAliveCap')}
+            onChange={(e) => { setRaw(e.target.value); setStatus('idle'); }}
+            style={{ width: 90, padding: '6px 10px', border: '1px solid var(--border-strong)', borderRadius: 5, fontSize: 13, background: 'var(--surface)', color: 'var(--text)', outline: 'none', boxSizing: 'border-box' }} />
+          <button className="btn btn-secondary btn-small" disabled={status === 'saving'} onClick={save}>{t('settings.save')}</button>
+          <SaveStatusLine status={status} message={message} savedText={t('settings.keepAliveCapSaved')} />
+        </div>
+      </SettingsField>
+    </div>
+  );
+}
+
+/** WI-269: marketplace index auto-refresh TTL (hours). Persists
+ *  plugins.marketplace_ttl_hours; 0 = off, blank = default (24h). The marketplace
+ *  section reads this to decide whether a stale cache should be re-cloned. */
+function MarketplaceTtlSetting() {
+  const { t } = useI18n();
+  const [raw, setRaw] = useState('24');
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    Promise.resolve(window.starriver.getSettings?.())
+      .then((s: any) => { const v = s?.plugins?.marketplace_ttl_hours; setRaw(v == null ? '24' : String(v)); })
+      .catch(() => {});
+  }, []);
+  const save = () => {
+    const trimmed = raw.trim();
+    let value: number | null;
+    if (!trimmed) {
+      value = null; // clear → host default → renderer falls back to 24h
+    } else {
+      const n = Number(trimmed);
+      if (!Number.isInteger(n) || n < 0 || n > 8760) {
+        setStatus('error'); setMessage(t('settings.invalidNumber')); return;
+      }
+      value = n;
+    }
+    setStatus('saving'); setMessage('');
+    Promise.resolve(window.starriver.updateSettings?.({ plugins: { marketplace_ttl_hours: value } }))
+      .then(() => { setStatus('saved'); })
+      .catch((e: any) => { setStatus('error'); setMessage(String(e?.message || e)); });
+  };
+  return (
+    <div style={{ marginBottom: 8 }}>
+      <SettingsField label={t('settings.marketplaceTtl')} hint={t('settings.marketplaceTtlHint')}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <input type="text" inputMode="numeric" value={raw} data-testid="marketplace-ttl-input"
+            aria-label={t('settings.marketplaceTtl')}
+            onChange={(e) => { setRaw(e.target.value); setStatus('idle'); }}
+            style={{ width: 90, padding: '6px 10px', border: '1px solid var(--border-strong)', borderRadius: 5, fontSize: 13, background: 'var(--surface)', color: 'var(--text)', outline: 'none', boxSizing: 'border-box' }} />
+          <button className="btn btn-secondary btn-small" disabled={status === 'saving'} onClick={save}>{t('settings.save')}</button>
+          <SaveStatusLine status={status} message={message} savedText={t('settings.marketplaceTtlSaved')} />
+        </div>
+      </SettingsField>
+    </div>
+  );
+}
+
+/** WI-268: map a persisted signature status to its i18n key. */
+function signatureStatusKey(status?: string | null): string {
+  if (status === 'signed-trusted') return 'plugins.sigTrusted';
+  if (status === 'signed-untrusted') return 'plugins.sigUntrusted';
+  return 'plugins.sigUnsigned';
+}
+
+/** WI-269: shared two-phase plugin update — dry-run preview (SHA pair + file
+ *  summary + signature status), confirm, then apply. Returns the applied entry,
+ *  or null when cancelled / already up to date. Throws on failure so each caller
+ *  surfaces the error in its own UI. Never applies silently. */
+async function runPluginUpdateTwoPhase(name: string, t: (key: string, vars?: any) => string): Promise<PluginEntry | null> {
+  const preview = await window.starriver.updatePlugin(name, true);
+  const changes = preview.changes ?? [];
+  const oldShort = (preview.oldSha || '').slice(0, 7);
+  const newShort = (preview.newSha || '').slice(0, 7);
+  if (changes.length === 0 && (!preview.newSha || preview.newSha === preview.oldSha)) {
+    window.alert(t('plugins.upToDate', { sha: newShort || '—' }));
+    return null;
+  }
+  const shaLine = oldShort || newShort ? `${oldShort || '—'} → ${newShort || '—'}\n` : '';
+  const lines = changes.slice(0, 12)
+    .map((c) => `${c.kind === 'added' ? '+' : c.kind === 'removed' ? '-' : '~'} ${c.path}`)
+    .join('\n');
+  const more = changes.length > 12 ? `\n… +${changes.length - 12}` : '';
+  const sigLine = t('plugins.updateSigLine', { sig: t(signatureStatusKey(preview.plugin?.signatureStatus)) });
+  const summary = `${shaLine}${sigLine}\n${t('plugins.updateFiles', { count: changes.length })}\n${lines}${more}`;
+  if (!window.confirm(t('plugins.updateConfirm', { name, summary }))) return null;
+  const applied = await window.starriver.updatePlugin(name, false);
+  await syncPluginTabs();
+  return applied.plugin;
+}
+
+/** WI-268: small assurance badge next to a plugin name (unsigned / trusted /
+ *  signed-but-untrusted-key). Trust is a label, not an install gate. */
+function PluginSignatureBadge({ status }: { status?: string | null }) {
+  const { t } = useI18n();
+  const color = status === 'signed-trusted' ? 'var(--success)'
+    : status === 'signed-untrusted' ? 'var(--warning)'
+    : 'var(--text-muted)';
+  return (
+    <span style={{ fontSize: 11, color, marginLeft: 6, border: `1px solid ${color}`, borderRadius: 3, padding: '1px 5px' }}>
+      {t(signatureStatusKey(status))}
+    </span>
+  );
+}
+
+/** WI-268: manage the user's trusted plugin signing keys (import base64 ed25519
+ *  public key + optional label, remove). Explicit trust — nothing auto-trusts. */
+function PluginTrustKeys() {
+  const { t } = useI18n();
+  const [keys, setKeys] = useState<{ publicKey: string; label?: string | null }[]>([]);
+  const [pub, setPub] = useState('');
+  const [label, setLabel] = useState('');
+  const [err, setErr] = useState<string | null>(null);
+  const refresh = useCallback(async () => {
+    try { setKeys(await window.starriver.pluginTrustList()); } catch (e) { console.error(e); }
+  }, []);
+  useEffect(() => { refresh(); }, [refresh]);
+  const add = async () => {
+    if (!pub.trim()) return;
+    setErr(null);
+    try {
+      setKeys(await window.starriver.pluginTrustAdd(pub.trim(), label.trim() || undefined));
+      setPub(''); setLabel('');
+    } catch (e: any) { setErr(e?.message || String(e)); }
+  };
+  const remove = async (publicKey: string) => {
+    try { setKeys(await window.starriver.pluginTrustRemove(publicKey)); } catch (e) { console.error(e); }
+  };
+  const inputStyle = { padding: '5px 8px', border: '1px solid var(--border-strong)', borderRadius: 5, fontSize: 12, outline: 'none' } as const;
+  return (
+    <div style={{ marginBottom: 12, padding: '10px 14px', borderRadius: 6, background: 'var(--surface)', border: '1px solid var(--border)' }}>
+      <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>{t('plugins.trustTitle')}</div>
+      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>{t('plugins.trustHint')}</div>
+      {keys.length === 0 && <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>{t('plugins.trustEmpty')}</div>}
+      {keys.map((k) => (
+        <div key={k.publicKey} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+          <code style={{ fontSize: 11, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{k.label ? `${k.label} — ` : ''}{k.publicKey}</code>
+          <button className="btn btn-secondary btn-small" style={{ fontSize: 11, padding: '2px 8px', color: 'var(--danger)' }} onClick={() => remove(k.publicKey)}>{t('plugins.trustRemove')}</button>
+        </div>
+      ))}
+      <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+        <input value={pub} onChange={(e) => setPub(e.target.value)} placeholder={t('plugins.trustKeyPlaceholder')} style={{ ...inputStyle, flex: 2 }} />
+        <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder={t('plugins.trustLabelPlaceholder')} style={{ ...inputStyle, flex: 1 }} />
+        <button className="btn btn-secondary btn-small" disabled={!pub.trim()} onClick={add}>{t('plugins.trustImport')}</button>
+      </div>
+      {err && <div style={{ fontSize: 12, color: 'var(--danger)', marginTop: 6 }}>{err}</div>}
+    </div>
+  );
+}
+
 export function PluginsTab() {
   const [plugins, setPlugins] = useState<PluginEntry[]>([]);
   const [segment, setSegment] = useState<'installed' | 'market'>('installed');
@@ -4351,6 +4634,7 @@ export function PluginsTab() {
   const [installUrl, setInstallUrl] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const { t } = useI18n();
 
   const refreshPlugins = useCallback(async () => {
     try { setPlugins(await window.starriver.listPlugins()); } catch (e) { console.error(e); }
@@ -4364,6 +4648,11 @@ export function PluginsTab() {
     if (!url.trim()) return;
     setBusy(true); setError(null);
     try {
+      // WI-268: preview first (dryRun) to surface the signature status before
+      // committing; a declared-but-invalid signature fails here, nothing written.
+      const preview = await window.starriver.installPlugin(url.trim(), true);
+      const sig = t(signatureStatusKey(preview.signatureStatus));
+      if (!confirm(t('plugins.installConfirm', { name: preview.name, sig }))) return;
       await window.starriver.installPlugin(url.trim());
       await refreshPlugins();
       await syncPluginTabs();
@@ -4434,6 +4723,8 @@ export function PluginsTab() {
               }}>Browse…</button>
             <button className="btn btn-primary btn-small" disabled={busy} onClick={() => handleInstall(installUrl)}>{busy ? 'Installing...' : 'Install'}</button>
           </div>
+          <PluginKeepAliveSetting />
+          <PluginTrustKeys />
           {plugins.length === 0 && <p className="empty-text">No plugins installed. Install from the Market or a URL above.</p>}
           {plugins.map((p) => (
             <div key={p.name} style={{ padding: '10px 14px', marginBottom: 6, borderRadius: 6, background: 'var(--surface)', border: '1px solid var(--border)' }}>
@@ -4442,6 +4733,7 @@ export function PluginsTab() {
                   <span style={{ fontWeight: 600, fontSize: 13 }}>{p.name}</span>
                   {p.version && <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 6 }}>v{p.version}</span>}
                   {(p as any).ui && <span style={{ fontSize: 11, color: 'var(--accent)', marginLeft: 6, background: 'var(--accent-soft)', borderRadius: 3, padding: '1px 5px' }}>UI</span>}
+                  <PluginSignatureBadge status={p.signatureStatus} />
                 </div>
                 <button className="btn btn-secondary btn-small" style={{ fontSize: 12, padding: '3px 10px', color: 'var(--danger)' }} onClick={() => handleUninstall(p)}>Uninstall</button>
               </div>
@@ -8687,8 +8979,8 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     if (codingFollowRef.current) bottomRef.current?.scrollIntoView({ block: 'end' });
   }, [messages]);
 
-  const addMessage = useCallback((role: Message['role'], content: string, streaming?: boolean, toolName?: string, meta?: unknown) => {
-    const msg: Message = { id: crypto.randomUUID(), role, content, streaming, toolName, ts: Date.now(), meta };
+  const addMessage = useCallback((role: Message['role'], content: string, streaming?: boolean, toolName?: string, meta?: unknown, toolInput?: string) => {
+    const msg: Message = { id: crypto.randomUUID(), role, content, streaming, toolName, ts: Date.now(), meta, toolInput };
     if (!sessionIdRef2.current) {
       // THE smoking-gun probe: any message appended while NO session is open
       // is what re-materializes the closed conversation over the New Task
@@ -9869,7 +10161,16 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           // Full-arguments fallback: terminal_*/mcp_* with no known display key show the full JSON (consistent
           // with trajectory and history rebuild), no longer degrading to a bare tool name.
           const args = toolArgsJson(event.input);
-          const tmid = addMessage('tool', cmd ? `🔧 ${tname}: ${cmd}` : args ? `🔧 ${tname}: ${args}` : `🔧 ${tname}...`, true, tname);
+          // WI-266: keep the UNCAPPED raw arguments for the node registry (the
+          // label's `args` is truncated at 2000 chars). String inputs are parsed
+          // then re-serialized; a non-JSON string is kept verbatim.
+          const rawInput = (() => {
+            try {
+              const parsed = typeof event.input === 'string' ? JSON.parse(event.input) : event.input;
+              return parsed && typeof parsed === 'object' ? JSON.stringify(parsed) : undefined;
+            } catch { return typeof event.input === 'string' ? event.input : undefined; }
+          })();
+          const tmid = addMessage('tool', cmd ? `🔧 ${tname}: ${cmd}` : args ? `🔧 ${tname}: ${args}` : `🔧 ${tname}...`, true, tname, undefined, rawInput);
           toolMsgIdRef.current[event.id || ''] = tmid;
           toolNameByIdRef.current[event.id || ''] = tname;
           const startedAt = Date.now();
@@ -10176,12 +10477,17 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   };
 
+  // WI-266: subscribe to node-registry changes so live tool rows re-resolve
+  // their contribution nodes when a plugin installs/uninstalls (the registry is
+  // module-level mutable state; React would not otherwise re-render on it).
+  useSyncExternalStore(subscribeConversationNodes, conversationNodesVersion);
+
   // Group messages into display items: assistant tool-call lines become tool cards,
   // and a directly-following tool-result message ("✓ …"/"✗ …") is attached to the
   // card as its execution result — one card shows command + result together.
   type CodingDisplay =
     | { key: string; type: 'msg'; message: Message }
-    | { key: string; type: 'tool'; tool: string; result?: string; ok?: boolean | null; streaming: boolean; isSubagent?: boolean; durationMsTool?: number }
+    | { key: string; type: 'tool'; tool: string; result?: string; ok?: boolean | null; streaming: boolean; isSubagent?: boolean; durationMsTool?: number; toolName?: string; toolInput?: string; meta?: unknown }
     | { key: string; type: 'step'; thinking: Message[]; items: CodingDisplay[] };
   const displayItems = useMemo<CodingDisplay[]>(() => {
     const items: CodingDisplay[] = [];
@@ -10253,7 +10559,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
         if (!step) step = { key: `step-${m.id}`, thinking: [], items: [] };
         for (const s of splitAssistantContent(m.content || '')) {
           if (s.kind === 'tool') {
-            step.items.push({ key: `${m.id}#t${n++}`, type: 'tool', tool: s.text, streaming: !!m.streaming, isSubagent: m.isSubagent, durationMsTool: m.durationMsTool });
+            step.items.push({ key: `${m.id}#t${n++}`, type: 'tool', tool: s.text, streaming: !!m.streaming, isSubagent: m.isSubagent, durationMsTool: m.durationMsTool, toolName: m.toolName, toolInput: m.toolInput, meta: m.meta });
           } else {
             step.items.push({ key: `${m.id}#p${n++}`, type: 'msg', message: { ...m, content: s.text } });
           }
@@ -10273,6 +10579,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
             key: `${m.id}#t${n++}`, type: 'tool', tool: content,
             result: m.result, ok: m.ok, streaming: !!m.streaming,
             isSubagent: m.isSubagent, durationMsTool: m.durationMsTool,
+            toolName: m.toolName, toolInput: m.toolInput, meta: m.meta,
           });
           continue;
         }
@@ -10285,11 +10592,17 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           last.ok = lead[1] === '✓';
           last.streaming = !!m.streaming;
           last.durationMsTool = m.durationMsTool ?? last.durationMsTool;
+          // WI-266: presentation meta arrives on the tool/result message — carry
+          // it (and any input/name) onto the card so the registry can render it.
+          last.meta = m.meta ?? last.meta;
+          last.toolInput = m.toolInput ?? last.toolInput;
+          last.toolName = m.toolName ?? last.toolName;
         } else {
           step.items.push({
             key: `${m.id}#t${n++}`, type: 'tool', tool: content,
             result: m.result, ok: m.ok, streaming: !!m.streaming,
             isSubagent: m.isSubagent, durationMsTool: m.durationMsTool,
+            toolName: m.toolName, toolInput: m.toolInput, meta: m.meta,
           });
         }
         continue;
@@ -10539,10 +10852,25 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           </div>
         );
       }
+      // WI-266: live Chat consumes the same node registry as trajectory replay.
+      // A hit renders the contribution node beneath a header-only ToolRow (the
+      // raw result is suppressed so it is not shown twice); a miss keeps the
+      // default ToolRow byte-for-byte. Subagent rows returned earlier; client
+      // feedback rows carry no meta.ui / matching toolName → null → unchanged.
+      const node = renderToolNode({
+        toolName: item.toolName || toolNameOf(item.tool),
+        input: item.toolInput,
+        output: item.result,
+        ok: item.ok,
+        meta: item.meta,
+        sessionId: sessionIdRef2.current || undefined,
+        surface: 'live',
+      });
       return (
         <div key={item.key} className="message tool">
           <div className="bubble">
-            <ToolRow content={item.tool} result={item.result} ok={item.ok} streaming={item.streaming} collapsible onOpenDiff={openReviewFile} durationMs={item.durationMsTool} />
+            <ToolRow content={item.tool} result={node ? undefined : item.result} ok={item.ok} streaming={item.streaming} collapsible onOpenDiff={openReviewFile} durationMs={item.durationMsTool} />
+            {node}
             {item.streaming && <span className="cursor-blink">|</span>}
           </div>
         </div>
@@ -13300,10 +13628,208 @@ export function SettingsModelsSection() {
   );
 }
 
+/** WI-264: plugin marketplaces — add a git source (its root `marketplace.json`
+ *  is the index), browse its plugins with installed state, and install through the
+ *  regular SHA-locked path. Adding an existing name refreshes it. Tolerates an
+ *  older preload without the marketplace methods (block renders empty). */
+export function PluginMarketplaceSection({ onInstalled }: { onInstalled?: () => void }) {
+  const { t } = useI18n();
+  const [markets, setMarkets] = useState<MarketplaceListing[] | null>(null);
+  const [url, setUrl] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // WI-269: re-clone marketplace caches whose lastRefreshAt is older than the
+  // configured TTL (default 24h; 0 = off). Fire-and-forget; offline failures keep
+  // the old cache and surface no error.
+  const refreshStaleMarkets = async (list: MarketplaceListing[]) => {
+    let ttlHours = 24;
+    try {
+      const settings: any = await window.starriver.getSettings?.();
+      const v = settings?.plugins?.marketplace_ttl_hours;
+      if (typeof v === 'number') ttlHours = v;
+    } catch { /* fall back to default */ }
+    if (ttlHours <= 0) return;
+    const nowSec = Date.now() / 1000;
+    const stale = list.filter((m) => !m.missing && (nowSec - Number(m.lastRefreshAt || 0)) > ttlHours * 3600);
+    if (stale.length === 0) return;
+    let changed = false;
+    await Promise.all(stale.map(async (m) => {
+      try { await window.starriver.marketplaceRefresh?.(m.name); changed = true; } catch { /* offline: keep old cache */ }
+    }));
+    if (changed) {
+      try { setMarkets((await window.starriver.marketplaceList?.()) ?? []); } catch { /* ignore */ }
+    }
+  };
+  const refresh = async () => {
+    const list = (await window.starriver.marketplaceList?.()) ?? [];
+    setMarkets(list);
+    void refreshStaleMarkets(list);
+  };
+  useEffect(() => {
+    refresh().catch((e) => setError(String(e?.message || e)));
+  }, []);
+
+  const fail = (e: any) => setError(String(e?.message || e));
+  const add = async (source: string) => {
+    const trimmed = source.trim();
+    if (!trimmed) return;
+    setBusy('add');
+    setError(null);
+    try {
+      await window.starriver.marketplaceAdd(trimmed);
+      setUrl('');
+      await refresh();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const remove = async (m: MarketplaceListing) => {
+    if (!window.confirm(t('plugins.marketplace.removeConfirm', { name: m.name }))) return;
+    setBusy(`remove:${m.name}`);
+    setError(null);
+    try {
+      setMarkets((await window.starriver.marketplaceRemove(m.name)) ?? []);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const install = async (m: MarketplaceListing, p: MarketplacePluginListing) => {
+    // Show the real source + the SHA the bits will be locked to — the index is
+    // upstream-controlled content, the confirm is the user's audit point.
+    const where = p.sourceKind === 'subdir' ? `${m.sourceUrl} (${p.source})` : p.source;
+    const sha = (m.resolvedSha || p.sha || '').slice(0, 7) || '—';
+    if (!window.confirm(t('plugins.marketplace.installConfirm', { name: p.name, where, sha }))) return;
+    setBusy(`install:${m.name}:${p.name}`);
+    setError(null);
+    try {
+      await window.starriver.marketplaceInstall(m.name, p.name);
+      await refresh();
+      await syncPluginTabs();
+      onInstalled?.();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** WI-269: one-click update of an installed marketplace plugin through the
+   *  shared two-phase flow (preview → confirm → apply); never silent. */
+  const updatePlugin = async (p: MarketplacePluginListing) => {
+    setBusy(`update:${p.name}`);
+    setError(null);
+    try {
+      const applied = await runPluginUpdateTwoPhase(p.name, t);
+      if (applied) { await refresh(); onInstalled?.(); }
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const muted: React.CSSProperties = { fontSize: 12, color: 'var(--text-muted)' };
+  return (
+    <div data-testid="plugin-marketplaces" style={{ marginBottom: 16 }}>
+      <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>{t('plugins.marketplace.title')}</div>
+      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8, lineHeight: 1.6 }}>
+        {t('plugins.marketplace.hint')}
+      </div>
+      <MarketplaceTtlSetting />
+      <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+        <input data-testid="marketplace-url" className="input" value={url} placeholder={t('plugins.marketplace.urlPlaceholder')}
+          onChange={(e) => setUrl(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') void add(url); }}
+          style={{ flex: 1, fontSize: 12 }} />
+        <button className="btn btn-secondary btn-small" data-testid="marketplace-add" disabled={busy !== null || !url.trim()}
+          style={{ fontSize: 12, padding: '3px 10px' }} onClick={() => add(url)}>{t('plugins.marketplace.add')}</button>
+      </div>
+      {error && <div data-testid="marketplace-error" role="alert" style={{ fontSize: 12, color: 'var(--danger)', marginBottom: 8 }}>{error}</div>}
+      {markets && markets.length === 0 && <div style={muted}>{t('plugins.marketplace.empty')}</div>}
+      {(markets ?? []).map((m) => (
+        <div key={m.name} data-testid={`marketplace-card-${m.name}`}
+          style={{ padding: '10px 12px', marginBottom: 8, borderRadius: 6, background: 'var(--bg-soft)', border: '1px solid var(--border)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontWeight: 600, fontSize: 13 }}>{m.name}</span>
+            <span title={m.resolvedSha} style={{ fontSize: 11, color: 'var(--text-muted)' }}>@ {(m.resolvedSha || '').slice(0, 7) || '—'}</span>
+            <span style={{ marginLeft: 'auto', ...muted }}>{t('plugins.marketplace.count', { count: m.pluginCount })}</span>
+            <button className="btn btn-secondary btn-small" data-testid={`marketplace-refresh-${m.name}`} disabled={busy !== null}
+              style={{ fontSize: 12, padding: '3px 10px' }} onClick={() => add(m.sourceUrl)}>{t('plugins.marketplace.refresh')}</button>
+            <button className="btn btn-secondary btn-small" data-testid={`marketplace-remove-${m.name}`} disabled={busy !== null}
+              style={{ fontSize: 12, padding: '3px 10px', color: 'var(--danger)' }} onClick={() => remove(m)}>{t('plugins.marketplace.remove')}</button>
+          </div>
+          {m.description && <div style={{ ...muted, marginTop: 4 }}>{m.description}</div>}
+          <div style={{ ...muted, fontSize: 11, marginTop: 2 }}>{m.sourceUrl}</div>
+          {m.missing && <div data-testid={`marketplace-missing-${m.name}`} style={{ fontSize: 12, color: 'var(--warning)', marginTop: 4 }}>{t('plugins.marketplace.missing')}</div>}
+          {m.plugins.map((p) => (
+            <div key={p.name} data-testid={`marketplace-plugin-${m.name}-${p.name}`}
+              style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', borderTop: '1px solid var(--border)', marginTop: 6 }}>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <span style={{ fontSize: 13 }}>{p.name}</span>
+                {p.installed && p.updateAvailable && (
+                  <span data-testid={`marketplace-update-badge-${p.name}`}
+                    style={{ fontSize: 11, color: 'var(--warning)', marginLeft: 6, border: '1px solid var(--warning)', borderRadius: 3, padding: '1px 5px' }}>
+                    {t('plugins.marketplace.updateAvailable')}
+                  </span>
+                )}
+                {p.version && <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 4 }}>v{p.version}</span>}
+                {p.description && <div style={muted}>{p.description}</div>}
+                <div style={{ ...muted, fontSize: 11 }}>{p.sourceKind === 'subdir' ? p.source : hostOf(p.source)}</div>
+              </div>
+              {p.installed ? (
+                <>
+                  <span data-testid={`marketplace-installed-${p.name}`} title={p.installedSha ?? ''}
+                    style={{ fontSize: 11, color: 'var(--accent)', whiteSpace: 'nowrap' }}>
+                    {t('plugins.marketplace.installed')}{p.installedSha ? ` @ ${p.installedSha.slice(0, 7)}` : ''}
+                  </span>
+                  {p.updateAvailable && (
+                    <button className="btn btn-secondary btn-small" data-testid={`marketplace-update-${p.name}`} disabled={busy !== null}
+                      style={{ fontSize: 12, padding: '3px 10px', whiteSpace: 'nowrap', color: 'var(--warning)' }}
+                      onClick={() => updatePlugin(p)}>{t('plugins.marketplace.update')}</button>
+                  )}
+                </>
+              ) : (
+                <button className="btn btn-secondary btn-small" data-testid={`marketplace-install-${p.name}`} disabled={busy !== null}
+                  style={{ fontSize: 12, padding: '3px 10px', whiteSpace: 'nowrap' }} onClick={() => install(m, p)}>{t('plugins.marketplace.install')}</button>
+              )}
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Host of an absolute git URL for display (`https://github.com/o/r.git` → `github.com/o/r`). */
+function hostOf(source: string): string {
+  try {
+    return new URL(source).host + new URL(source).pathname.replace(/\.git$/, '');
+  } catch {
+    return source.replace(/^git@([^:]+):/, '$1/').replace(/\.git$/, '');
+  }
+}
+
+/** Settings → Plugins: marketplace block on top, the installed list below
+ *  (reloaded whenever a marketplace install lands). */
+export function SettingsPluginsSection() {
+  const [installedVersion, setInstalledVersion] = useState(0);
+  return (
+    <div>
+      <PluginMarketplaceSection onInstalled={() => setInstalledVersion((v) => v + 1)} />
+      <InstalledPluginsSection key={installedVersion} />
+    </div>
+  );
+}
+
 /** Plugin inventory: installed plugins with their contributions (UI tabs,
  * permissions, skills) and uninstall — the read-mostly
- *  ui-settings plugin pane. Install/market stay in the Plugins tab. */
-export function SettingsPluginsSection() {
+ *  ui-settings plugin pane. */
+function InstalledPluginsSection() {
   const { t } = useI18n();
   const [plugins, setPlugins] = useState<PluginEntry[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -13322,6 +13848,20 @@ export function SettingsPluginsSection() {
       const list = await window.starriver.uninstallPlugin(p.name);
       setPlugins(list ?? []);
       await syncPluginTabs();
+    } catch (e: any) {
+      setLoadError(String(e?.message || e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** WI-261: two-phase update — dry-run preview (SHA pair + file summary),
+   *  confirm, then apply. Cancel leaves the install untouched. */
+  const update = async (p: PluginEntry) => {
+    setBusy(p.name);
+    try {
+      const applied = await runPluginUpdateTwoPhase(p.name, t);
+      if (applied) setPlugins((prev) => (prev ?? []).map((x) => (x.name === p.name ? applied : x)));
     } catch (e: any) {
       setLoadError(String(e?.message || e));
     } finally {
@@ -13355,7 +13895,10 @@ export function SettingsPluginsSection() {
             {p.version && <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v{p.version}</span>}
             {p.ui && <span style={{ fontSize: 11, color: 'var(--accent)', background: 'var(--accent-soft)', borderRadius: 3, padding: '1px 5px' }}>UI</span>}
             <button className="btn btn-secondary btn-small" disabled={busy === p.name}
-              style={{ fontSize: 12, padding: '3px 10px', color: 'var(--danger)', marginLeft: 'auto' }}
+              style={{ fontSize: 12, padding: '3px 10px', marginLeft: 'auto' }}
+              onClick={() => update(p)}>{t('plugins.update')}</button>
+            <button className="btn btn-secondary btn-small" disabled={busy === p.name}
+              style={{ fontSize: 12, padding: '3px 10px', color: 'var(--danger)' }}
               onClick={() => uninstall(p)}>{t('plugins.uninstall')}</button>
           </div>
           {p.description && <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{p.description}</div>}
@@ -13380,6 +13923,7 @@ export function SettingsPluginsSection() {
           {(p.installedAt || p.installed_at) && (
             <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
               {t('plugins.installedAt')} {(p.installedAt || p.installed_at).slice(0, 10)}
+              {p.resolvedSha && <span title={p.resolvedSha}> @ {p.resolvedSha.slice(0, 7)}</span>}
             </div>
           )}
         </div>
@@ -14209,9 +14753,14 @@ function App() {
         onMouseLeave={(e) => (e.target as HTMLElement).style.background = 'transparent'} />
       <main className="main-content" style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
         {(() => {
+          // WI-263: plugin tabs render only inside the keep-alive container below —
+          // a tab that moves between parents remounts, which is exactly what
+          // keep-alive exists to prevent.
+          if (tab.startsWith('plugin:')) return null;
           const active = getTab(tab);
           return active ? active.render({ debugEnabled }) : null;
         })()}
+        <PluginTabKeepAlive activeId={tab.startsWith('plugin:') ? tab : null} debugEnabled={debugEnabled} />
       </main>
       {showSettings && (
         <SettingsDialog

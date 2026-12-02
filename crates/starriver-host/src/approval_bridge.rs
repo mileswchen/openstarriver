@@ -47,7 +47,33 @@ impl ApprovalDecision {
 
 struct Pending {
     tx: oneshot::Sender<ApprovalDecision>,
+    /// WI-256: read-only metadata captured at claim time, so a rebuilt
+    /// plugin frame can re-render the exact approval card it lost.
+    info: PendingApprovalInfo,
 }
+
+/// WI-256: read-only projection of one pending approval, surfaced through
+/// `pluginTask.pendingApprovals` (ownership-gated). The decision channel
+/// (`tx`) never leaves the bridge — plugins present, the host arbitrates.
+#[derive(Debug, Clone)]
+pub struct PendingApprovalInfo {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub call_id: Option<String>,
+    pub reason: Option<String>,
+    /// Tool arguments as JSON text (same normalization as the approval/asked
+    /// audit event), capped at [`ARGUMENTS_PROJECTION_CAP`].
+    pub arguments: Option<String>,
+    /// True when `arguments` was truncated for the projection; the full
+    /// arguments remain in the persisted approval/asked audit event.
+    pub arguments_truncated: bool,
+    /// Claim time, milliseconds since epoch.
+    pub asked_at: u64,
+}
+
+/// Projection cap for one approval's arguments (the audit event keeps all).
+const ARGUMENTS_PROJECTION_CAP: usize = 16 * 1024;
 
 pub struct ApprovalBridge {
     registry: Arc<dyn AgentRegistry>,
@@ -95,6 +121,22 @@ impl ApprovalBridge {
             .rev()
             .find(|(id, _)| id == request_id)
             .map(|(_, decision)| *decision)
+    }
+
+    /// WI-256: pending approvals for one session, oldest first. Read-only
+    /// clone projection — the oneshot senders stay inside the bridge, so
+    /// querying can never resolve or disturb a waiting request.
+    pub fn pending_for_session(&self, session_id: &str) -> Vec<PendingApprovalInfo> {
+        let mut infos: Vec<PendingApprovalInfo> = self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.info.session_id == session_id)
+            .map(|p| p.info.clone())
+            .collect();
+        infos.sort_by_key(|i| i.asked_at);
+        infos
     }
 
     pub fn register(&self, bus: &EventBus) -> cordis_rslite::EffectHandle {
@@ -156,7 +198,41 @@ impl ApprovalBridge {
                     return Ok(ApprovalOutcome::Unavailable);
                 };
                 let (tx, rx) = oneshot::channel();
-                pending.lock().unwrap().insert(id.clone(), Pending { tx });
+                // WI-256: capture the card metadata while `req` is in scope —
+                // a rebuilt plugin frame re-renders from this projection.
+                // Arguments normalize exactly like the approval/asked audit
+                // event (erased Value → JsonValue → JSON text).
+                let (arguments, arguments_truncated) = match &req.arguments {
+                    Some(value) => match JsonValue::from_value(value)
+                        .ok()
+                        .and_then(|json| json.to_json_string().ok())
+                    {
+                        Some(text) if text.len() > ARGUMENTS_PROJECTION_CAP => {
+                            let mut cut = ARGUMENTS_PROJECTION_CAP;
+                            while !text.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            (Some(text[..cut].to_string()), true)
+                        }
+                        Some(text) => (Some(text), false),
+                        None => (None, false),
+                    },
+                    None => (None, false),
+                };
+                let info = PendingApprovalInfo {
+                    request_id: id.clone(),
+                    session_id: req.agent_id.clone(),
+                    tool_name: req.tool_name.clone(),
+                    call_id: req.call_id.clone(),
+                    reason: req.reason.clone(),
+                    arguments,
+                    arguments_truncated,
+                    asked_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or_default(),
+                };
+                pending.lock().unwrap().insert(id.clone(), Pending { tx, info });
                 session_latest
                     .lock()
                     .unwrap()
@@ -260,6 +336,27 @@ mod tests {
         ApprovalBridge::new(registry)
     }
 
+    /// WI-256: test constructor for a pending slot with card metadata.
+    fn pending_slot(
+        tx: oneshot::Sender<ApprovalDecision>,
+        request_id: &str,
+        session_id: &str,
+    ) -> Pending {
+        Pending {
+            tx,
+            info: PendingApprovalInfo {
+                request_id: request_id.into(),
+                session_id: session_id.into(),
+                tool_name: "bash".into(),
+                call_id: Some("call-1".into()),
+                reason: Some("needs network".into()),
+                arguments: Some("{\"command\":\"ls\"}".into()),
+                arguments_truncated: false,
+                asked_at: 1_000,
+            },
+        }
+    }
+
     // ── wait semantics: a decision wins, a dropped channel cancels, no clock ──
 
     #[tokio::test]
@@ -289,7 +386,7 @@ mod tests {
             .pending
             .lock()
             .unwrap()
-            .insert("ap-1".into(), Pending { tx });
+            .insert("ap-1".into(), pending_slot(tx, "ap-1", "s1"));
         assert!(bridge.respond("ap-1", ApprovalDecision::Allow { remember: true }));
         assert_eq!(
             rx.blocking_recv(),
@@ -311,7 +408,7 @@ mod tests {
     fn cancel_session_pending_resolves_latest_and_is_idempotent() {
         let bridge = empty_bridge();
         let (tx, rx) = oneshot::channel::<ApprovalDecision>();
-        bridge.pending.lock().unwrap().insert("ap-1".into(), Pending { tx });
+        bridge.pending.lock().unwrap().insert("ap-1".into(), pending_slot(tx, "ap-1", "s1"));
         bridge
             .session_latest
             .lock()
@@ -327,6 +424,156 @@ mod tests {
         // …and a second switch (or a switch with nothing pending) is a no-op.
         assert!(!bridge.cancel_session_pending("s1"));
         assert!(!bridge.cancel_session_pending("other"));
+    }
+
+    // ── WI-256: pending projection for approval-card recovery ──
+
+    #[test]
+    fn pending_for_session_projects_filters_and_clears_on_decision() {
+        let bridge = empty_bridge();
+        let (tx1, _rx1) = oneshot::channel::<ApprovalDecision>();
+        let (tx2, _rx2) = oneshot::channel::<ApprovalDecision>();
+        let (tx3, _rx3) = oneshot::channel::<ApprovalDecision>();
+        {
+            let mut pending = bridge.pending.lock().unwrap();
+            let mut a = pending_slot(tx1, "ap-1", "s1");
+            a.info.asked_at = 2_000;
+            let mut b = pending_slot(tx2, "ap-2", "s1");
+            b.info.asked_at = 1_000; // older → sorts first
+            pending.insert("ap-1".into(), a);
+            pending.insert("ap-2".into(), b);
+            pending.insert("ap-3".into(), pending_slot(tx3, "ap-3", "s2"));
+        }
+        let s1 = bridge.pending_for_session("s1");
+        assert_eq!(s1.len(), 2);
+        assert_eq!(s1[0].request_id, "ap-2", "oldest first");
+        assert_eq!(s1[1].request_id, "ap-1");
+        assert_eq!(s1[0].tool_name, "bash");
+        assert_eq!(s1[0].call_id.as_deref(), Some("call-1"));
+        assert_eq!(s1[0].reason.as_deref(), Some("needs network"));
+        assert!(s1[0].arguments.is_some());
+        assert!(!s1[0].arguments_truncated);
+        // Session isolation + empty is a normal state.
+        assert_eq!(bridge.pending_for_session("s2").len(), 1);
+        assert!(bridge.pending_for_session("nobody").is_empty());
+        // A decision removes the slot from the projection (respond path).
+        assert!(bridge.respond("ap-2", ApprovalDecision::Reject));
+        let after = bridge.pending_for_session("s1");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].request_id, "ap-1");
+    }
+
+    #[tokio::test]
+    async fn claim_captures_card_metadata_from_the_request() {
+        // End-to-end through the waterfall: the claimed pending slot must
+        // carry the request's tool/call/reason/arguments for card recovery.
+        use cordis_rslite::BoxFuture;
+        use starriver_agent_loop::registry::InMemoryAgentRegistry;
+        use starriver_kernel::agent::{
+            Agent, AgentCancelCause, AgentOptions, AgentStatus, InboxTarget,
+        };
+        use starriver_kernel::llm::Message;
+        use starriver_kernel::session::{Session, SessionId};
+
+        struct StubAgent {
+            id: SessionId,
+            options: AgentOptions,
+            session: Session,
+            ctx: cordis_rslite::Context,
+        }
+        impl Agent for StubAgent {
+            fn id(&self) -> &SessionId { &self.id }
+            fn options(&self) -> &AgentOptions { &self.options }
+            fn session(&self) -> &Session { &self.session }
+            fn status(&self) -> AgentStatus { AgentStatus::Idle }
+            fn ctx(&self) -> &cordis_rslite::Context { &self.ctx }
+            fn followup(&self, _: Message) {}
+            fn steer(&self, _: Message) {}
+            fn inject(&self, _: Message) {}
+            fn send(&self, _: Message, _: InboxTarget, _: bool) {}
+            fn cancel(&self, _: AgentCancelCause, _: bool) -> bool { false }
+            fn when_idle(&self) -> BoxFuture<()> { Box::pin(async {}) }
+        }
+
+        let bus = EventBus::new();
+        let registry: Arc<dyn AgentRegistry> = Arc::new(InMemoryAgentRegistry::new());
+        let agent = {
+            let inner_bus = EventBus::new();
+            let ctx = cordis_rslite::Context::new().with_event_bus(&inner_bus);
+            let session = Session::new(SessionId("s1".into()), inner_bus);
+            Arc::new(StubAgent {
+                id: SessionId("s1".into()),
+                options: AgentOptions::default(),
+                session,
+                ctx,
+            })
+        };
+        let _ = registry.register(agent.clone()).unwrap();
+        let mut asked = vec![
+            ("id".into(), JsonValue::String("ar-1".into())),
+            ("callId".into(), JsonValue::String("call-7".into())),
+        ];
+        asked.push(("toolName".into(), JsonValue::String("bash".into())));
+        agent
+            .session()
+            .append("approval/asked", JsonValue::Object(asked))
+            .unwrap();
+
+        let bridge = ApprovalBridge::new(registry.clone());
+        let _handle = bridge.register(&bus);
+        let event = Arc::new(ApprovalRequestEvent {
+            req: starriver_kernel::approval::ApprovalRequest {
+                agent_id: "s1".into(),
+                tool_name: "bash".into(),
+                call_id: Some("call-7".into()),
+                reason: Some("writes outside workspace".into()),
+                signal: None,
+                arguments: Some(
+                    JsonValue::Object(vec![(
+                        "command".into(),
+                        JsonValue::String("rm -rf /tmp/x".into()),
+                    )])
+                    .to_value(),
+                ),
+            },
+            signal: None,
+        });
+        let pending_probe = bridge.pending_for_session("s1");
+        assert!(pending_probe.is_empty(), "nothing claimed before the request");
+        // Drive the waterfall concurrently so the claim lands while the
+        // request is still awaiting its decision.
+        let handle = tokio::spawn({
+            let bus = bus.clone();
+            async move {
+                bus.waterfall_scoped(&cordis_rslite::Context::new(), event, || {
+                    Box::pin(async { Ok(ApprovalOutcome::Unavailable) })
+                })
+                .await
+                .unwrap()
+            }
+        });
+        // Wait for the claim to appear.
+        let mut claimed = Vec::new();
+        for _ in 0..200 {
+            claimed = bridge.pending_for_session("s1");
+            if !claimed.is_empty() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(claimed.len(), 1, "the request must claim its audit pair");
+        assert_eq!(claimed[0].request_id, "ar-1");
+        assert_eq!(claimed[0].session_id, "s1");
+        assert_eq!(claimed[0].tool_name, "bash");
+        assert_eq!(claimed[0].call_id.as_deref(), Some("call-7"));
+        assert_eq!(claimed[0].reason.as_deref(), Some("writes outside workspace"));
+        let args = claimed[0].arguments.as_deref().unwrap();
+        assert!(args.contains("rm -rf /tmp/x"), "{args}");
+        assert!(!claimed[0].arguments_truncated);
+        assert!(claimed[0].asked_at > 0);
+        // Resolve and let the waterfall finish; the projection clears.
+        assert!(bridge.respond("ar-1", ApprovalDecision::Allow { remember: false }));
+        let outcome = handle.await.unwrap();
+        assert_eq!(outcome, ApprovalOutcome::AllowedOnce);
+        assert!(bridge.pending_for_session("s1").is_empty());
     }
 
     // ── BUG-24: the audit-pair claim must match the callId VALUE ──

@@ -64,6 +64,9 @@ pub const PERM_UI_CONTRIB: &str = "ui:contrib";
 pub const PERM_SHELL_REPLACE: &str = "shell:replace";
 /// WI-LAN chat: read peers/history, send messages, resolve chat images.
 pub const PERM_LAN_CHAT: &str = "lan:chat";
+/// WI-258: host-managed plugin widget state (read+write unified; a plugin's
+/// own persisted UI state, scoped and quota-limited by the host).
+pub const PERM_WIDGET_STATE: &str = "widget:state";
 
 /// Caller identity and permissions: the main client holds everything;
 /// plugin frames hold a subset per their manifest allowlist.

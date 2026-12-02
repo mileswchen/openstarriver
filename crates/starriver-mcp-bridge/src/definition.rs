@@ -306,9 +306,7 @@ impl ToolExecutor for McpToolExecutor {
                     message: render_mcp_result(&result),
                 });
             }
-            Ok(Value::new(serde_json::json!({
-                "output": render_mcp_result(&result),
-            })))
+            Ok(mcp_tool_value(&result))
         })
     }
 }
@@ -594,6 +592,38 @@ pub fn render_mcp_result(result: &serde_json::Value) -> String {
     serde_json::to_string_pretty(result).unwrap_or_default()
 }
 
+/// WI-266: the tool-value envelope for a successful `tools/call`. The model
+/// sees only `output` (the renderer `text_content` reads that key alone); the
+/// raw result's `_meta` rides along verbatim when present so the presentation
+/// hook can surface `_meta.ui` widgets. Without `_meta` the envelope shape is
+/// byte-identical to the pre-WI-266 form.
+pub fn mcp_tool_value(result: &serde_json::Value) -> Value {
+    let mut envelope = serde_json::json!({ "output": render_mcp_result(result) });
+    if let Some(meta) = result.get("_meta") {
+        envelope["_meta"] = meta.clone();
+    }
+    Value::new(envelope)
+}
+
+/// WI-266: presentation hook for MCP tools — surfaces ONLY `_meta.ui` (the
+/// widget contract) as `{"ui": …}`. Pure over its inputs and soft-fails (None)
+/// on any unexpected shape, per the ToolPresentationMeta contract. Registered
+/// per tool name by the host's MCP registration path.
+pub fn mcp_ui_presentation_meta() -> starriver_kernel::tools::ToolPresentationMeta {
+    Arc::new(|_args, value| {
+        let json = if let Ok(json) = value.downcast::<starriver_kernel::json::JsonValue>() {
+            json.to_serde_json().ok()?
+        } else {
+            value.downcast::<serde_json::Value>().ok()?.as_ref().clone()
+        };
+        let ui = json.get("_meta")?.get("ui")?;
+        if !ui.is_object() {
+            return None;
+        }
+        Some(serde_json::json!({ "ui": ui }))
+    })
+}
+
 /// True when the MCP result carries `isError: true`.
 pub(crate) fn mcp_result_is_error(result: &serde_json::Value) -> bool {
     result
@@ -811,6 +841,62 @@ mod tests {
             render_mcp_result(&result),
             serde_json::to_string_pretty(&serde_json::json!({"ok": true, "n": 3})).unwrap()
         );
+    }
+
+    /// WI-266: the envelope carries `_meta` verbatim only when the MCP result
+    /// has it; the model-facing renderer reads `output` alone, so `_meta` never
+    /// reaches the model text.
+    #[test]
+    fn mcp_tool_value_carries_meta_only_when_present_and_model_never_sees_it() {
+        let plain = serde_json::json!({"content": [{"type": "text", "text": "hi"}]});
+        let v = mcp_tool_value(&plain);
+        let j = v.downcast::<serde_json::Value>().unwrap();
+        assert_eq!(j["output"], "hi");
+        assert!(j.get("_meta").is_none(), "no _meta → envelope shape unchanged");
+
+        let with_meta = serde_json::json!({
+            "content": [{"type": "text", "text": "hi"}],
+            "_meta": {"ui": {"plugin": "x", "resource": "ui/w.html"}, "vendor": 1}
+        });
+        let v2 = mcp_tool_value(&with_meta);
+        let j2 = v2.downcast::<serde_json::Value>().unwrap();
+        assert_eq!(j2["_meta"]["ui"]["plugin"], "x");
+        assert_eq!(j2["output"], "hi");
+        // Model-facing content is output only — _meta must not leak.
+        let blocks = text_content(&Value::new(serde_json::json!({})), &v2);
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
+            starriver_kernel::llm::ContentBlock::Text(t) => {
+                assert_eq!(t, "hi");
+                assert!(!t.contains("_meta") && !t.contains("vendor"));
+            }
+            other => panic!("expected text block, got {other:?}"),
+        }
+    }
+
+    /// WI-266: the presentation hook surfaces ONLY `_meta.ui`, is pure, and
+    /// soft-fails (None) on every unexpected shape — both runtime spellings.
+    #[test]
+    fn mcp_ui_presentation_meta_surfaces_ui_only_and_soft_fails() {
+        let hook = mcp_ui_presentation_meta();
+        let args = Value::new(serde_json::json!({}));
+        let ui = serde_json::json!({"plugin": "x", "resource": "ui/w.html"});
+        let good = Value::new(serde_json::json!({"output": "hi", "_meta": {"ui": ui, "vendor": 1}}));
+        assert_eq!(hook(&args, &good), Some(serde_json::json!({"ui": ui})));
+        // Kernel JsonValue spelling (the runtime executor path).
+        let kj = starriver_kernel::json::JsonValue::from_serde_json(
+            serde_json::json!({"_meta": {"ui": ui}}),
+        );
+        assert_eq!(hook(&args, &Value::new(kj)), Some(serde_json::json!({"ui": ui})));
+        // Soft-fail cases.
+        for bad in [
+            serde_json::json!({"output": "hi"}),                          // no _meta
+            serde_json::json!({"_meta": {"vendor": 1}}),                  // no ui
+            serde_json::json!({"_meta": {"ui": "not-an-object"}}),        // ui non-object
+            serde_json::json!({"_meta": "nope"}),                         // _meta non-object
+        ] {
+            assert_eq!(hook(&args, &Value::new(bad.clone())), None, "{bad}");
+        }
     }
 
     #[test]

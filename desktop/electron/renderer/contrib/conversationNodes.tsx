@@ -17,6 +17,11 @@ import {
 export interface ConversationNodeContext extends ToolNodeContext {
   /** Session id (cross-row aggregating contributions — the todo card — need it as a dedup/persistence key). */
   sessionId?: string;
+  /** WI-266: which surface is rendering — live Chat or trajectory replay. A few
+   *  built-in nodes (the todo card) already have a dedicated session-global live
+   *  surface, so they render only in replay to avoid duplicating it live. Plugin
+   *  and meta.ui nodes ignore this. Defaults to replay semantics when absent. */
+  surface?: 'live' | 'replay';
 }
 
 export interface ConversationNodeDefinition {
@@ -36,6 +41,26 @@ interface NodeEntry {
 
 const byToolName = new Map<string, NodeEntry[]>();
 const wildcard: NodeEntry[] = [];
+
+// WI-266: registry-change subscription. The maps above are module-level mutable
+// state, so React does not re-render on register/unregister by itself — the live
+// Chat list subscribes (useSyncExternalStore) and re-resolves nodes when plugins
+// install/uninstall. Version is a monotonic counter (snapshot for the store).
+let nodesVersion = 0;
+const nodesListeners = new Set<() => void>();
+function bumpNodesVersion(): void {
+  nodesVersion++;
+  for (const listener of nodesListeners) listener();
+}
+/** Current registry version (useSyncExternalStore snapshot). */
+export function conversationNodesVersion(): number {
+  return nodesVersion;
+}
+/** Subscribe to registry changes; returns an unsubscribe. */
+export function subscribeConversationNodes(listener: () => void): () => void {
+  nodesListeners.add(listener);
+  return () => { nodesListeners.delete(listener); };
+}
 
 function bucketFor(definition: ConversationNodeDefinition): NodeEntry[] {
   return definition.toolName
@@ -65,10 +90,11 @@ export function registerConversationNode(
   bucket.push(entry);
   bucket.sort((a, b) =>
     (a.definition.priority ?? 100) - (b.definition.priority ?? 100));
+  bumpNodesVersion();
   return {
     dispose: () => {
       const index = bucket.findIndex((e) => e.definition === definition);
-      if (index >= 0) bucket.splice(index, 1);
+      if (index >= 0) { bucket.splice(index, 1); bumpNodesVersion(); }
     },
   };
 }
@@ -85,6 +111,7 @@ export function removeConversationNodes(owner: string): void {
   for (const key of [...slotBridge.keys()]) {
     if (key.startsWith(`${owner}\u0000`)) slotBridge.delete(key);
   }
+  bumpNodesVersion();
 }
 
 /** Unregister nodes matching an owner prefix (bulk cleanup of `plugin:`-prefixed contributions). */

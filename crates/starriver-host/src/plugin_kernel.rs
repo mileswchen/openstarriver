@@ -1615,7 +1615,17 @@ impl PluginKernel {
         for definition in definitions {
             let name = definition.name.clone();
             match self.tools.register(definition) {
-                Ok(handle) => registered.push((name, handle)),
+                Ok(handle) => {
+                    // WI-266: MCP tools may declare a widget via the result's
+                    // `_meta.ui`; the pure hook surfaces it as presentation meta
+                    // (model never sees it). Re-discovery overwrites by name; a
+                    // hook left for an unregistered name is simply never called.
+                    self.tools.register_presentation_meta(
+                        &name,
+                        crate::mcp::definition::mcp_ui_presentation_meta(),
+                    );
+                    registered.push((name, handle))
+                }
                 Err(error) => {
                     for (_, handle) in registered.drain(..) {
                         handle.dispose_async().await;

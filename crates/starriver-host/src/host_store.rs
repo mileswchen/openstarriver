@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use cordis_rslite::EffectHandle;
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use starriver_kernel::json::JsonValue;
 use starriver_kernel::session::SessionEventOccurred;
 
@@ -85,6 +86,46 @@ fn add_column_if_missing(
     }
 }
 
+/// WI-258: per-value cap (serialized JSON UTF-8 bytes) for widget state.
+pub const WIDGET_STATE_VALUE_MAX: usize = 64 * 1024;
+/// WI-258: per-plugin total cap (sum of value_json bytes) for widget state.
+pub const WIDGET_STATE_PLUGIN_MAX: usize = 1024 * 1024;
+
+/// WI-258: store-level widget state errors. Quota variants carry the numbers
+/// the protocol surfaces; `Sqlite` wraps infrastructure failures.
+#[derive(Debug)]
+pub enum WidgetStateStoreError {
+    ValueTooLarge(usize),
+    Quota { used: usize, limit: usize },
+    Sqlite(String),
+}
+
+impl std::fmt::Display for WidgetStateStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ValueTooLarge(bytes) => write!(f, "value too large ({bytes} bytes)"),
+            Self::Quota { used, limit } => write!(f, "plugin state quota exceeded ({used}/{limit})"),
+            Self::Sqlite(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for WidgetStateStoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e.to_string())
+    }
+}
+
+/// WI-258: list-row metadata (no value payload — keeps responses small).
+#[derive(Debug, Clone)]
+pub struct WidgetStateKeyInfo {
+    pub key: String,
+    pub surface: String,
+    pub session_id: String,
+    pub bytes: usize,
+    pub updated_at: i64,
+}
+
 impl HostStore {
     /// Open (or create) the host store and register the bus projection
     /// listener for `session/event` occurrences.
@@ -141,6 +182,18 @@ impl HostStore {
                seq_watermark INTEGER NOT NULL DEFAULT 0,
                agent         TEXT,
                origin        TEXT
+             );
+             -- WI-258: host-managed plugin widget state (opaque-origin iframes
+             -- have no localStorage). Scope = (plugin, surface, session_id, key);
+             -- surface '' = plugin-global, session_id '' = tab/plugin-level.
+             CREATE TABLE IF NOT EXISTS widget_state (
+               plugin     TEXT NOT NULL,
+               surface    TEXT NOT NULL DEFAULT '',
+               session_id TEXT NOT NULL DEFAULT '',
+               key        TEXT NOT NULL,
+               value_json TEXT NOT NULL,
+               updated_at INTEGER NOT NULL,
+               PRIMARY KEY (plugin, surface, session_id, key)
              );",
         )?;
         // Additive migration for DBs created before the per-session execution
@@ -806,6 +859,156 @@ impl HostStore {
         })
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
+    }
+
+    /// WI-258: upsert one widget-state value with quota enforcement. The value
+    /// byte cap and the per-plugin total cap are checked inside one transaction
+    /// on the single connection, so concurrent sets cannot oversell and a
+    /// rejected write leaves the prior value intact. Returns the stored bytes.
+    pub fn widget_state_set(
+        &self,
+        plugin: &str,
+        surface: &str,
+        session_id: &str,
+        key: &str,
+        value_json: &str,
+        now_ms: i64,
+    ) -> Result<usize, WidgetStateStoreError> {
+        let bytes = value_json.len();
+        if bytes > WIDGET_STATE_VALUE_MAX {
+            return Err(WidgetStateStoreError::ValueTooLarge(bytes));
+        }
+        let conn = self.db.lock().expect("host store poisoned");
+        let tx = conn.unchecked_transaction()?;
+        // Byte-accurate sizes: length(CAST(... AS BLOB)) counts UTF-8 bytes,
+        // not characters (length() on TEXT counts chars).
+        let old: i64 = tx
+            .query_row(
+                "SELECT length(CAST(value_json AS BLOB)) FROM widget_state
+                 WHERE plugin = ?1 AND surface = ?2 AND session_id = ?3 AND key = ?4",
+                rusqlite::params![plugin, surface, session_id, key],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let total: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(length(CAST(value_json AS BLOB))), 0)
+             FROM widget_state WHERE plugin = ?1",
+            [plugin],
+            |row| row.get(0),
+        )?;
+        let projected = (total - old) as usize + bytes;
+        if projected > WIDGET_STATE_PLUGIN_MAX {
+            return Err(WidgetStateStoreError::Quota {
+                used: projected,
+                limit: WIDGET_STATE_PLUGIN_MAX,
+            });
+        }
+        tx.execute(
+            "INSERT INTO widget_state (plugin, surface, session_id, key, value_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(plugin, surface, session_id, key)
+             DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            rusqlite::params![plugin, surface, session_id, key, value_json, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(bytes)
+    }
+
+    /// WI-258: read one value (raw JSON text + updated_at), or None if absent.
+    pub fn widget_state_get(
+        &self,
+        plugin: &str,
+        surface: &str,
+        session_id: &str,
+        key: &str,
+    ) -> Result<Option<(String, i64)>, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let row = conn
+            .query_row(
+                "SELECT value_json, updated_at FROM widget_state
+                 WHERE plugin = ?1 AND surface = ?2 AND session_id = ?3 AND key = ?4",
+                rusqlite::params![plugin, surface, session_id, key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// WI-258: delete one value (idempotent). Returns whether a row existed.
+    pub fn widget_state_delete(
+        &self,
+        plugin: &str,
+        surface: &str,
+        session_id: &str,
+        key: &str,
+    ) -> Result<bool, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let n = conn.execute(
+            "DELETE FROM widget_state
+             WHERE plugin = ?1 AND surface = ?2 AND session_id = ?3 AND key = ?4",
+            rusqlite::params![plugin, surface, session_id, key],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// WI-258: list key metadata for a plugin, optionally narrowed by surface
+    /// and/or session_id. Never returns value payloads (keeps responses small).
+    pub fn widget_state_list(
+        &self,
+        plugin: &str,
+        surface: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Vec<WidgetStateKeyInfo>, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let mut sql = String::from(
+            "SELECT key, surface, session_id, length(CAST(value_json AS BLOB)), updated_at
+             FROM widget_state WHERE plugin = ?1",
+        );
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(plugin.to_string())];
+        if let Some(surface) = surface {
+            sql.push_str(" AND surface = ?2");
+            params.push(Box::new(surface.to_string()));
+        }
+        if let Some(session_id) = session_id {
+            sql.push_str(if surface.is_some() { " AND session_id = ?3" } else { " AND session_id = ?2" });
+            params.push(Box::new(session_id.to_string()));
+        }
+        sql.push_str(" ORDER BY updated_at DESC, key ASC");
+        let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(refs.as_slice(), |row| {
+                Ok(WidgetStateKeyInfo {
+                    key: row.get(0)?,
+                    surface: row.get(1)?,
+                    session_id: row.get(2)?,
+                    bytes: row.get::<_, i64>(3)? as usize,
+                    updated_at: row.get(4)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    /// WI-258: total bytes currently stored for a plugin (quota introspection).
+    pub fn widget_state_usage_bytes(&self, plugin: &str) -> Result<usize, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(length(CAST(value_json AS BLOB))), 0)
+             FROM widget_state WHERE plugin = ?1",
+            [plugin],
+            |row| row.get(0),
+        )?;
+        Ok(total as usize)
+    }
+
+    /// WI-258: drop every state row owned by a plugin (uninstall cleanup).
+    pub fn widget_state_delete_for_plugin(&self, plugin: &str) -> Result<usize, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let n = conn.execute("DELETE FROM widget_state WHERE plugin = ?1", [plugin])?;
+        Ok(n)
     }
 }
 
@@ -1570,5 +1773,123 @@ mod round5_tests {
             Some(b.clone()),
             "moving a session across workspaces must move the projcache row too"
         );
+    }
+
+    // ── WI-258: widget_state ──────────────────────────────────────────────
+
+    /// A JSON string value of exactly `n` UTF-8 bytes (n >= 2).
+    fn json_str_bytes(n: usize) -> String {
+        format!("\"{}\"", "a".repeat(n - 2))
+    }
+
+    #[test]
+    fn widget_state_set_get_delete_list_roundtrip_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        // plugin-global (surface '', session '')
+        store.widget_state_set("demo", "", "", "mode", "\"rigorous\"", 100).unwrap();
+        // tab-scoped
+        store.widget_state_set("demo", "workbench", "", "cols", "[1,2]", 200).unwrap();
+        // session-scoped
+        store.widget_state_set("demo", "workbench", "s1", "run", "\"r-1\"", 300).unwrap();
+
+        assert_eq!(
+            store.widget_state_get("demo", "", "", "mode").unwrap(),
+            Some(("\"rigorous\"".to_string(), 100))
+        );
+        assert_eq!(store.widget_state_get("demo", "", "", "absent").unwrap(), None);
+        // scope isolation: same key, different surface/session is a different row
+        assert_eq!(store.widget_state_get("demo", "workbench", "", "mode").unwrap(), None);
+
+        // upsert overwrites value + timestamp
+        store.widget_state_set("demo", "", "", "mode", "\"fast\"", 400).unwrap();
+        assert_eq!(
+            store.widget_state_get("demo", "", "", "mode").unwrap(),
+            Some(("\"fast\"".to_string(), 400))
+        );
+
+        // list: all 3 keys for the plugin; narrowed by surface/session
+        let all = store.widget_state_list("demo", None, None).unwrap();
+        assert_eq!(all.len(), 3);
+        let tab = store.widget_state_list("demo", Some("workbench"), None).unwrap();
+        assert_eq!(tab.len(), 2);
+        let sess = store.widget_state_list("demo", Some("workbench"), Some("s1")).unwrap();
+        assert_eq!(sess.len(), 1);
+        assert_eq!(sess[0].key, "run");
+        assert_eq!(sess[0].bytes, "\"r-1\"".len());
+
+        // delete is idempotent
+        assert!(store.widget_state_delete("demo", "", "", "mode").unwrap());
+        assert!(!store.widget_state_delete("demo", "", "", "mode").unwrap());
+        assert_eq!(store.widget_state_get("demo", "", "", "mode").unwrap(), None);
+    }
+
+    #[test]
+    fn widget_state_value_cap_rejects_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        // exactly the cap is allowed
+        let max = json_str_bytes(WIDGET_STATE_VALUE_MAX);
+        store.widget_state_set("demo", "", "", "big", &max, 1).unwrap();
+        // one byte over → ValueTooLarge, prior value intact
+        let over = json_str_bytes(WIDGET_STATE_VALUE_MAX + 1);
+        let err = store.widget_state_set("demo", "", "", "big", &over, 2).unwrap_err();
+        assert!(matches!(err, WidgetStateStoreError::ValueTooLarge(b) if b == WIDGET_STATE_VALUE_MAX + 1));
+        assert_eq!(store.widget_state_get("demo", "", "", "big").unwrap().unwrap().0, max);
+    }
+
+    #[test]
+    fn widget_state_plugin_quota_no_oversell_and_original_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        // fill to exactly 1MB with 16 max-size values
+        let chunk = json_str_bytes(WIDGET_STATE_VALUE_MAX);
+        for i in 0..16 {
+            store.widget_state_set("demo", "", "", &format!("k{i}"), &chunk, i).unwrap();
+        }
+        assert_eq!(store.widget_state_usage_bytes("demo").unwrap(), WIDGET_STATE_PLUGIN_MAX);
+        // one more byte over the total → Quota, nothing written
+        let err = store.widget_state_set("demo", "", "", "extra", "\"\"", 99).unwrap_err();
+        assert!(matches!(err, WidgetStateStoreError::Quota { limit, .. } if limit == WIDGET_STATE_PLUGIN_MAX));
+        assert_eq!(store.widget_state_usage_bytes("demo").unwrap(), WIDGET_STATE_PLUGIN_MAX);
+        assert_eq!(store.widget_state_get("demo", "", "", "extra").unwrap(), None);
+        // overwriting an existing key does not double-count (old bytes subtracted)
+        store.widget_state_set("demo", "", "", "k0", &chunk, 100).unwrap();
+        assert_eq!(store.widget_state_usage_bytes("demo").unwrap(), WIDGET_STATE_PLUGIN_MAX);
+        // another plugin has its own budget
+        store.widget_state_set("other", "", "", "x", &chunk, 1).unwrap();
+        assert_eq!(store.widget_state_usage_bytes("other").unwrap(), WIDGET_STATE_VALUE_MAX);
+    }
+
+    #[test]
+    fn widget_state_quota_counts_utf8_bytes_not_chars() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        // "中文" = 2 quote bytes + 6 UTF-8 bytes = 8 bytes (4 chars)
+        let v = "\"中文\"";
+        assert_eq!(v.len(), 8);
+        store.widget_state_set("demo", "", "", "k", v, 1).unwrap();
+        assert_eq!(store.widget_state_usage_bytes("demo").unwrap(), 8);
+        assert_eq!(store.widget_state_list("demo", None, None).unwrap()[0].bytes, 8);
+    }
+
+    #[test]
+    fn widget_state_delete_for_plugin_and_persistence_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("host.db");
+        {
+            let store = HostStore::open(db.clone(), EventBus::new()).unwrap();
+            store.widget_state_set("demo", "", "", "a", "1", 1).unwrap();
+            store.widget_state_set("demo", "tab", "s", "b", "2", 2).unwrap();
+            store.widget_state_set("keep", "", "", "c", "3", 3).unwrap();
+        }
+        // reopen → durable recovery
+        let store = HostStore::open(db.clone(), EventBus::new()).unwrap();
+        assert_eq!(store.widget_state_get("demo", "", "", "a").unwrap(), Some(("1".to_string(), 1)));
+        assert_eq!(store.widget_state_get("demo", "tab", "s", "b").unwrap(), Some(("2".to_string(), 2)));
+        // uninstall cleanup drops only the target plugin
+        assert_eq!(store.widget_state_delete_for_plugin("demo").unwrap(), 2);
+        assert_eq!(store.widget_state_list("demo", None, None).unwrap().len(), 0);
+        assert_eq!(store.widget_state_get("keep", "", "", "c").unwrap(), Some(("3".to_string(), 3)));
     }
 }

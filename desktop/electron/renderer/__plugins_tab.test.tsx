@@ -5,6 +5,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, fireEvent } from '@testing-library/react';
 import { PluginsTab } from './app';
+import { I18nProvider } from './i18n';
 
 const PLACEHOLDER = 'Install from local dir or git URL';
 
@@ -26,7 +27,7 @@ describe('PluginsTab Browse… (pick plugin directory from the UI)', () => {
   it('fills the install input with the picked directory', async () => {
     const selectDirectory = vi.fn().mockResolvedValue('/Users/me/ccprj/openstarriver/plugins/xhs-seeding');
     mockBridge(selectDirectory);
-    const { getByPlaceholderText, getByText, getByDisplayValue } = render(<PluginsTab />);
+    const { getByPlaceholderText, getByText, getByDisplayValue } = render(<I18nProvider><PluginsTab /></I18nProvider>);
     // Browse sits between the input and Install in the installed tab.
     const browse = getByText('Browse…');
     expect(browse.compareDocumentPosition(getByPlaceholderText(PLACEHOLDER)) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
@@ -42,7 +43,7 @@ describe('PluginsTab Browse… (pick plugin directory from the UI)', () => {
   it('keeps the typed path when the dialog is cancelled (null)', async () => {
     const selectDirectory = vi.fn().mockResolvedValue(null);
     mockBridge(selectDirectory);
-    const { getByPlaceholderText, getByText } = render(<PluginsTab />);
+    const { getByPlaceholderText, getByText } = render(<I18nProvider><PluginsTab /></I18nProvider>);
     const input = getByPlaceholderText(PLACEHOLDER) as HTMLInputElement;
     fireEvent.change(input, { target: { value: 'https://github.com/me/some-plugin' } });
     fireEvent.click(getByText('Browse…'));

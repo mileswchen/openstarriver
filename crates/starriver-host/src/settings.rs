@@ -427,6 +427,21 @@ pub struct BrowserSection {
     pub max_sessions: Option<usize>,
 }
 
+/// Plugin UI settings (WI-267). `plugins: {}` is valid; every field is an
+/// optional override falling back to the renderer default when unset.
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct PluginsSection {
+    /// How many plugin tabs stay mounted (hidden) when switched away — the
+    /// keep-alive LRU cap, including the active tab. Default 3; 0 disables
+    /// keep-alive (switching away unmounts immediately). Valid range 0..=10.
+    pub keep_alive_cap: Option<usize>,
+    /// WI-269: marketplace index auto-refresh TTL in hours. None → default 24;
+    /// 0 disables auto-refresh (manual refresh still works). The renderer reads
+    /// this to decide whether a stale marketplace cache should be re-cloned.
+    pub marketplace_ttl_hours: Option<u64>,
+}
+
 /// Root settings document.
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -438,6 +453,7 @@ pub struct Settings {
     pub subagents: SubagentSection,
     pub apps: AppsSection,
     pub browser: BrowserSection,
+    pub plugins: PluginsSection,
 }
 
 impl Settings {
@@ -535,6 +551,13 @@ impl Settings {
             }
             if reminder.args_preview_chars == Some(0) {
                 anyhow::bail!("agent.repeat_tool_reminder.args_preview_chars must be > 0");
+            }
+        }
+        // WI-267: keep-alive cap is bounded so a bad patch is rejected wholesale
+        // instead of mounting an unbounded number of plugin frames.
+        if let Some(cap) = self.plugins.keep_alive_cap {
+            if cap > 10 {
+                anyhow::bail!("plugins.keep_alive_cap must be <= 10 (found {cap})");
             }
         }
         Ok(())
@@ -675,6 +698,7 @@ mod tests {
                 ..Default::default()
             },
             browser: BrowserSection::default(),
+            plugins: PluginsSection::default(),
         };
         let ps = settings.to_prompt_settings();
         assert_eq!(settings.apps.ide_command.as_deref(), Some("code '{dir}'"));
@@ -694,6 +718,7 @@ mod tests {
             agent: AgentSection::default(),
             apps: AppsSection::default(),
             browser: BrowserSection::default(),
+            plugins: PluginsSection::default(),
             llm: LlmSection {
                 execution_mode: "standard".into(),
                 image_model: None,
@@ -914,6 +939,71 @@ mod tests {
         );
         assert!(bad.is_err());
         assert_eq!(settings.prompt.include_identity, true, "original untouched");
+    }
+
+    /// WI-267: plugins.keep_alive_cap persists through the settings channel,
+    /// is bounded 0..=10, and a null patch clears the override back to default.
+    #[test]
+    fn plugins_keep_alive_cap_patch_persists_and_validates() {
+        assert_eq!(Settings::default().plugins.keep_alive_cap, None);
+        let updated = Settings::default()
+            .update_from_patch(&serde_json::json!({ "plugins": { "keep_alive_cap": 5 } }))
+            .expect("patch");
+        assert_eq!(updated.plugins.keep_alive_cap, Some(5));
+        // Survives a YAML roundtrip (the on-disk settings.yaml path).
+        let yaml = serde_yaml::to_string(&updated).unwrap();
+        let reloaded: Settings = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(reloaded.plugins.keep_alive_cap, Some(5));
+        // 0 is the explicit "off" value, allowed.
+        assert_eq!(
+            Settings::default()
+                .update_from_patch(&serde_json::json!({ "plugins": { "keep_alive_cap": 0 } }))
+                .unwrap().plugins.keep_alive_cap,
+            Some(0)
+        );
+        // Out of range rejected wholesale.
+        assert!(Settings::default()
+            .update_from_patch(&serde_json::json!({ "plugins": { "keep_alive_cap": 11 } }))
+            .is_err());
+        // Null clears the override.
+        let cleared = updated
+            .update_from_patch(&serde_json::json!({ "plugins": { "keep_alive_cap": null } }))
+            .unwrap();
+        assert_eq!(cleared.plugins.keep_alive_cap, None);
+        // Deep merge preserves unrelated sections.
+        let mut s = Settings::default();
+        s.agent.max_parallel_tool_calls = Some(4);
+        let merged = s
+            .update_from_patch(&serde_json::json!({ "plugins": { "keep_alive_cap": 2 } }))
+            .unwrap();
+        assert_eq!(merged.agent.max_parallel_tool_calls, Some(4));
+        assert_eq!(merged.plugins.keep_alive_cap, Some(2));
+    }
+
+    /// WI-269: plugins.marketplace_ttl_hours persists through the settings
+    /// channel; None = default (24h handled by the renderer), 0 = off, null clears.
+    #[test]
+    fn plugins_marketplace_ttl_hours_patch_persists() {
+        assert_eq!(Settings::default().plugins.marketplace_ttl_hours, None);
+        let updated = Settings::default()
+            .update_from_patch(&serde_json::json!({ "plugins": { "marketplace_ttl_hours": 12 } }))
+            .expect("patch");
+        assert_eq!(updated.plugins.marketplace_ttl_hours, Some(12));
+        let yaml = serde_yaml::to_string(&updated).unwrap();
+        let reloaded: Settings = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(reloaded.plugins.marketplace_ttl_hours, Some(12));
+        // 0 disables auto-refresh, allowed.
+        assert_eq!(
+            Settings::default()
+                .update_from_patch(&serde_json::json!({ "plugins": { "marketplace_ttl_hours": 0 } }))
+                .unwrap().plugins.marketplace_ttl_hours,
+            Some(0)
+        );
+        // Null clears back to default.
+        let cleared = updated
+            .update_from_patch(&serde_json::json!({ "plugins": { "marketplace_ttl_hours": null } }))
+            .unwrap();
+        assert_eq!(cleared.plugins.marketplace_ttl_hours, None);
     }
 
     /// toolOrder parity: the guide order must carry the rest sentinel

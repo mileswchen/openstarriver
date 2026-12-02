@@ -253,13 +253,6 @@
     "terminalsColStarted": "开始",
     "terminalsColElapsed": "时长",
     "terminalsColStatus": "状态",
-    "terminalDone": "完成",
-    "terminalsShellLabel": "Shell 命令",
-    "terminalsColCommand": "命令",
-    "terminalsColSession": "会话",
-    "terminalsColStarted": "开始",
-    "terminalsColElapsed": "时长",
-    "terminalsColStatus": "状态",
     "terminalPurposeServer": "开发服务器",
     "terminalPurposeWatch": "监视任务",
     "terminalPurposeRepl": "交互式会话",
@@ -419,11 +412,51 @@
     "uninstall": "卸载",
     "sourceUrl": "源地址",
     "noPlugins": "尚未安装插件。",
-    "installedAt": "安装于"
+    "installedAt": "安装于",
+    "update": "更新",
+    "updateConfirm": "更新插件「{name}」？\n\n{summary}",
+    "updateFiles": "{count} 个文件变更：",
+    "upToDate": "插件已是最新（{sha}）。",
+    "engine": {
+      "startConfirm": "启动插件「{name}」的本地引擎？\n\n将执行：{command}"
+    },
+    "marketplace": {
+      "title": "插件市场",
+      "hint": "市场是一个 git 仓库，根目录放 marketplace.json 索引。添加后即可浏览并一键安装（按索引 SHA 锁定）；再次添加同名市场即刷新。",
+      "add": "添加市场",
+      "urlPlaceholder": "市场仓库 git 地址，如 https://github.com/you/plugins.git",
+      "empty": "尚未添加插件市场。",
+      "count": "{count} 个插件",
+      "refresh": "刷新",
+      "remove": "移除市场",
+      "removeConfirm": "移除市场「{name}」？只删除索引与缓存，已安装的插件不受影响。",
+      "install": "安装",
+      "installed": "已安装",
+      "installConfirm": "从市场安装插件「{name}」？\n\n来源：{where}\n锁定：{sha}",
+      "missing": "市场缓存已丢失，请重新添加该市场以刷新。",
+      "updateAvailable": "有更新",
+      "update": "更新"
+    },
+    "sigUnsigned": "未签名",
+    "sigTrusted": "已签名 · 可信",
+    "sigUntrusted": "已签名 · 未信任密钥",
+    "installConfirm": "安装插件「{name}」？\n\n签名：{sig}",
+    "updateSigLine": "签名：{sig}",
+    "trustTitle": "受信任的签名密钥",
+    "trustHint": "导入发布者的 ed25519 公钥（base64）以信任其签名的插件。未签名插件仍可安装。",
+    "trustEmpty": "暂无受信任密钥。",
+    "trustRemove": "移除",
+    "trustImport": "导入",
+    "trustKeyPlaceholder": "公钥（base64）",
+    "trustLabelPlaceholder": "备注（可选）"
   },
   "pluginTabs": {
-    "starpaper": { "workbench": "论文工作台" },
-    "xhs-seeding": { "workbench": "种草工作台" }
+    "starpaper": {
+      "workbench": "论文工作台"
+    },
+    "xhs-seeding": {
+      "workbench": "种草工作台"
+    }
   },
   "settings": {
     "title": "设置",
@@ -486,6 +519,12 @@
     "noProviders": "尚未配置任何 provider 路由——请到「模型」页添加。",
     "providerModels": "{count} 个模型",
     "pluginsHint": "已安装插件清单——贡献物与权限。安装与市场管理在「插件」页。",
+    "keepAliveCap": "页签保活上限",
+    "keepAliveCapHint": "切走时仍保持挂载的插件页签数（0–10，默认 3）。0 表示关闭保活——切走即卸载。留空保存可恢复默认。",
+    "keepAliveCapSaved": "已保存——立即生效",
+    "marketplaceTtl": "市场刷新间隔（小时）",
+    "marketplaceTtlHint": "市场索引超过该小时数未刷新时自动重新拉取（默认 24）。0 关闭自动刷新；手动刷新仍可用。留空保存可恢复默认。",
+    "marketplaceTtlSaved": "已保存——立即生效",
     "skillsCount": "{count} 个技能",
     "uiTabs": "UI 标签页",
     "permissions": "权限",

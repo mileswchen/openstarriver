@@ -168,6 +168,16 @@ contextBridge.exposeInMainWorld('starriver', {
   // Models page "open config file": open ~/.starriver/settings.yaml in the system editor.
   openModelsConfig: (): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('shell:openModelsConfig'),
+  // WI-255 S2/S3: plugin local-engine lifecycle + shell.openExternal. Called
+  // only by the plugin host (pluginHost.tsx) after the manifest permission gate
+  // and the startCommand confirm — plugin frames have no ipcRenderer access.
+  engineStatus: (plugin: string): Promise<any> => ipcRenderer.invoke('engine:status', plugin),
+  engineStartCommand: (plugin: string): Promise<any> => ipcRenderer.invoke('engine:startCommand', plugin),
+  engineStart: (plugin: string, confirmedCommand: string): Promise<any> =>
+    ipcRenderer.invoke('engine:start', plugin, confirmedCommand),
+  engineStop: (plugin: string): Promise<any> => ipcRenderer.invoke('engine:stop', plugin),
+  pluginOpenExternal: (args: { plugin: string; url?: string; path?: string }): Promise<{ ok: boolean; code?: string; error?: string }> =>
+    ipcRenderer.invoke('plugin:openExternal', args),
   // Settings page: whether to also stop the background service (starriverd) on exit. Default off (shared service).
   getQuitStopsDaemon: (): Promise<boolean> => ipcRenderer.invoke('prefs:getQuitStopsDaemon'),
   setQuitStopsDaemon: (value: boolean): Promise<boolean> =>

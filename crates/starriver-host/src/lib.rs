@@ -28,7 +28,11 @@ pub mod plan_mode;
 pub mod plan_review_bridge;
 pub mod plugin;
 pub mod plugin_kernel;
+pub mod plugin_market;
 pub mod plugin_net;
+pub mod plugin_fingerprint;
+pub mod plugin_sign;
+pub mod plugin_trust;
 pub mod plugin_task;
 pub mod preset;
 pub mod prompt_override;
@@ -51,6 +55,7 @@ pub mod tool_call;
 pub mod tools;
 pub mod types;
 pub mod ui_channel;
+pub mod widget_state;
 pub mod workspace;
 
 #[cfg(test)]

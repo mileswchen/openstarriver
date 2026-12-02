@@ -697,6 +697,7 @@ pub(crate) fn project_archive_trace(
             model: None,
             duration_ms: None,
             ttft_ms: None,
+            meta: None,
         });
     }
     let mut rows = project_trace_entries(entries, tool_names);
@@ -1224,6 +1225,18 @@ pub(crate) fn build_trace_snapshot(
 /// for reasoning blocks, tool_use with name+input, tool_result with output+ok).
 /// Plugin-sourced plumbing messages (runtime-context snapshots) are excluded,
 /// matching project_chat_messages.
+/// WI-265: presentation meta is persisted verbatim on the `tool/result` event
+/// data (agent-loop `append_tool_result`); surface it on tool_result trace rows
+/// so replay renders `meta.ui` widgets exactly like the live path. Only
+/// tool/result events carry it; absent/malformed meta → None, keeping old
+/// sessions' JSON shape byte-identical (skip_serializing_if).
+fn tool_result_meta(entry: &SurfaceEntry) -> Option<serde_json::Value> {
+    if entry.event_type != "tool/result" {
+        return None;
+    }
+    entry.data.get("meta").and_then(|v| v.to_serde_json().ok())
+}
+
 pub(crate) fn project_trace_entries(
     entries: Vec<SurfaceEntry>,
     tool_names: &HashMap<String, String>,
@@ -1246,6 +1259,7 @@ pub(crate) fn project_trace_entries(
         model: None,
         duration_ms: None,
         ttft_ms: None,
+        meta: None,
     };
     for entry in entries {
         if entry.event_type == "request/header" {
@@ -1277,6 +1291,7 @@ pub(crate) fn project_trace_entries(
                 model: None,
                 duration_ms: None,
                 ttft_ms: None,
+                meta: None,
             });
             continue;
         }
@@ -1307,6 +1322,7 @@ pub(crate) fn project_trace_entries(
                     model: None,
                     duration_ms: None,
                     ttft_ms: None,
+                    meta: None,
                 });
             }
             continue;
@@ -1315,6 +1331,7 @@ pub(crate) fn project_trace_entries(
         let entry_time = entry.time;
         let entry_meta = entry.meta.clone();
         let entry_usage = entry.usage;
+        let result_meta = tool_result_meta(&entry);
         let Some(message) = entry.message else {
             continue;
         };
@@ -1366,6 +1383,7 @@ pub(crate) fn project_trace_entries(
                 model: None,
                 duration_ms: None,
                 ttft_ms: None,
+                meta: None,
             };
             base_fields(&mut row);
             out.push(row);
@@ -1414,6 +1432,7 @@ pub(crate) fn project_trace_entries(
                     row.kind = "tool_result".to_string();
                     row.tool_output = Some(flatten_blocks(content));
                     row.tool_ok = Some(!*is_error);
+                    row.meta = result_meta.clone();
                     base_fields(&mut row);
                     out.push(row);
                 }
@@ -1466,6 +1485,7 @@ pub(crate) fn project_trace_entries(
                     row.kind = "tool_result".to_string();
                     row.tool_output = Some(flatten_blocks(content));
                     row.tool_ok = Some(!*is_error);
+                    row.meta = result_meta.clone();
                     base_fields(&mut row);
                     out.push(row);
                 }
@@ -3616,6 +3636,92 @@ mod projection_tests {
         assert_eq!(out[0].tool_output.as_deref(), Some("out"));
         assert_eq!(out[0].turn, Some(1.0));
         assert_eq!(out[0].step, Some(2.0));
+    }
+
+    /// WI-265: a tool/result SurfaceEntry with arbitrary event data (the
+    /// presentation meta lives in `data.meta`, persisted by append_tool_result).
+    fn trace_tool_result_with_data(data: JsonValue, role: MessageRole) -> SurfaceEntry {
+        SurfaceEntry {
+            seq: 9,
+            time: 2_000,
+            event_type: "tool/result".into(),
+            data,
+            usage: None,
+            message: Some(KernelMessage {
+                id: MessageId("m".into()),
+                role,
+                content: vec![ContentBlock::ToolResult {
+                    call_id: CallId("c".into()),
+                    content: vec![ContentBlock::Text("out".into())],
+                    is_error: false,
+                }],
+                source: MessageSource::user(),
+            }),
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn trace_tool_result_surfaces_persisted_presentation_meta() {
+        let meta = serde_json::json!({
+            "ui": { "plugin": "starpaper", "resource": "ui/widgets/paper.html", "title": "Paper" }
+        });
+        // Both row-building sites: the user-role tool block loop and the generic
+        // block match (non-user role carrying a ToolResult block).
+        for role in [MessageRole::User, MessageRole::Assistant] {
+            let e = trace_tool_result_with_data(
+                JsonValue::Object(vec![("meta".into(), JsonValue::from_serde_json(meta.clone()))]),
+                role,
+            );
+            let out = project_trace(vec![e]);
+            assert_eq!(out[0].kind, "tool_result");
+            assert_eq!(out[0].meta, Some(meta.clone()), "role {role:?}");
+        }
+    }
+
+    #[test]
+    fn trace_tool_result_without_meta_keeps_json_shape() {
+        let out = project_trace(vec![trace_tool_result_with_data(JsonValue::Null, MessageRole::User)]);
+        assert_eq!(out[0].meta, None);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert!(json.get("meta").is_none(), "absent meta must not appear in the JSON");
+    }
+
+    #[test]
+    fn trace_meta_is_opaque_and_only_from_tool_result_events() {
+        // Non-object meta passes through verbatim — the host never judges the
+        // shape; the renderer's metaUiWidgetSpec guards it.
+        let e = trace_tool_result_with_data(
+            JsonValue::Object(vec![("meta".into(), JsonValue::String("opaque".into()))]),
+            MessageRole::User,
+        );
+        assert_eq!(project_trace(vec![e])[0].meta, Some(serde_json::json!("opaque")));
+        // A stray data.meta on a non-tool/result event must not leak onto rows.
+        let mut a = trace_assistant(1_000, vec![ContentBlock::Text("hi".into())], None, None, None);
+        a.data = JsonValue::Object(vec![(
+            "meta".into(),
+            JsonValue::from_serde_json(serde_json::json!({ "ui": {} })),
+        )]);
+        assert!(project_trace(vec![a]).iter().all(|r| r.meta.is_none()));
+    }
+
+    #[test]
+    fn archive_compaction_marks_carry_no_meta() {
+        let mark = SurfaceEntry {
+            seq: 5,
+            time: 1_000,
+            event_type: "compaction/summary".into(),
+            data: JsonValue::Object(vec![
+                ("summary".into(), JsonValue::String("folded".into())),
+                ("meta".into(), JsonValue::from_serde_json(serde_json::json!({ "ui": {} }))),
+            ]),
+            usage: None,
+            message: None,
+            meta: None,
+        };
+        let (rows, compactions) = project_archive_trace(vec![mark], &HashMap::new());
+        assert_eq!(compactions, 1);
+        assert!(rows.iter().all(|r| r.meta.is_none()), "compaction marks never carry tool meta");
     }
 
     #[test]

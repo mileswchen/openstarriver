@@ -57,6 +57,43 @@ pub(crate) fn set_always_on_in_skill_md(content: &str, always_on: bool) -> Optio
     Some(format!("---\n{}\n---{}", lines.join("\n"), body))
 }
 
+/// WI-268: convert a persisted plugin entry to the wire types (shared by the
+/// install preview; the other paths keep their inline conversions).
+fn plugin_entry_types(entry: crate::plugin::PluginEntry) -> types::PluginEntry {
+    types::PluginEntry {
+        name: entry.name,
+        description: entry.description,
+        version: entry.version,
+        skills: entry.skills,
+        ui: entry.ui.map(|ui| types::PluginUiEntry {
+            entry: ui.entry,
+            tabs: ui
+                .tabs
+                .into_iter()
+                .map(|t| types::PluginUiTab { id: t.id, title: t.title, titles: t.titles })
+                .collect(),
+            permissions: ui.permissions,
+            theme: ui.theme,
+            icon: ui.icon,
+            background: ui.background,
+            max_permission_preset: ui.max_permission_preset,
+            net: ui.net.map(|net| types::PluginNetEntry { allow: net.allow }),
+            local_engine: ui.local_engine.map(|e| types::LocalEngineEntry {
+                port: e.port,
+                health_path: e.health_path,
+                start_command: e.start_command,
+            }),
+            signature: ui.signature,
+        }),
+        source_url: entry.source_url,
+        resolved_sha: entry.resolved_sha,
+        source_subdir: entry.source_subdir,
+        installed_at: entry.installed_at,
+        signature_status: entry.signature_status,
+        content_fingerprint: entry.content_fingerprint,
+    }
+}
+
 impl HostRuntime {
     pub fn list_skills(&self) -> Vec<types::SkillInfo> {
         self.skill_runtime.list_skills()
@@ -295,10 +332,20 @@ impl HostRuntime {
                             icon: ui.icon,
                             background: ui.background,
                             max_permission_preset: ui.max_permission_preset,
+                            signature: ui.signature,
                             net: ui.net.map(|net| types::PluginNetEntry { allow: net.allow }),
+                            local_engine: ui.local_engine.map(|e| types::LocalEngineEntry {
+                                port: e.port,
+                                health_path: e.health_path,
+                                start_command: e.start_command,
+                            }),
                         }),
                         source_url: p.source_url.clone(),
+                        resolved_sha: p.resolved_sha.clone(),
+                        source_subdir: p.source_subdir.clone(),
                         installed_at: p.installed_at.clone(),
+                        signature_status: p.signature_status.clone(),
+                        content_fingerprint: p.content_fingerprint.clone(),
                     })
                     .collect()
             })
@@ -329,16 +376,191 @@ impl HostRuntime {
                 icon: ui.icon,
                 background: ui.background,
                 max_permission_preset: ui.max_permission_preset,
+                signature: ui.signature,
                 net: ui.net.map(|net| types::PluginNetEntry { allow: net.allow }),
+                local_engine: ui.local_engine.map(|e| types::LocalEngineEntry {
+                    port: e.port,
+                    health_path: e.health_path,
+                    start_command: e.start_command,
+                }),
             }),
             source_url: entry.source_url,
+            resolved_sha: entry.resolved_sha,
+            source_subdir: entry.source_subdir,
             installed_at: entry.installed_at,
+            signature_status: entry.signature_status,
+            content_fingerprint: entry.content_fingerprint,
         })
+    }
+
+    /// WI-268: install preview (dry-run) — resolve + assess the manifest
+    /// signature without writing anything; the confirm dialog shows the status.
+    pub fn install_plugin_preview(&self, source_url: String) -> anyhow::Result<types::PluginEntry> {
+        let entry = crate::plugin::preview_plugin(&source_url)?;
+        Ok(plugin_entry_types(entry))
+    }
+
+    /// WI-272: install the `subdir` of a source (git repo root → `<repo>/<subdir>`);
+    /// `None` = whole source. The host validates the subdir (`is_safe_relative`)
+    /// and records it so `update_plugin` keeps resolving the same subdirectory.
+    pub fn install_plugin_from(&self, source_url: String, subdir: Option<String>) -> anyhow::Result<types::PluginEntry> {
+        let entry = crate::plugin::install_plugin_from(&crate::plugin::home_dir(), &source_url, subdir.as_deref())?;
+        self.skill_runtime.scan_default_dirs();
+        Ok(plugin_entry_types(entry))
+    }
+
+    /// WI-272: rooted-subdir install preview (dry-run) — same resolution +
+    /// signature assessment as `install_plugin_from`, nothing written.
+    pub fn install_plugin_preview_from(&self, source_url: String, subdir: Option<String>) -> anyhow::Result<types::PluginEntry> {
+        let entry = crate::plugin::preview_plugin_from(&crate::plugin::home_dir(), &source_url, subdir.as_deref())?;
+        Ok(plugin_entry_types(entry))
+    }
+
+    /// WI-268: list the user's trusted plugin signing keys.
+    pub fn plugin_trust_list(&self) -> Vec<crate::plugin_trust::TrustedKey> {
+        crate::plugin_trust::TrustStore::load().list().to_vec()
+    }
+
+    /// WI-268: import a trusted signing key (validated; idempotent by key bytes).
+    pub fn plugin_trust_add(&self, public_key: String, label: Option<String>) -> anyhow::Result<Vec<crate::plugin_trust::TrustedKey>> {
+        crate::plugin_trust::TrustStore::load().add(&public_key, label)
+    }
+
+    /// WI-268: remove a trusted signing key.
+    pub fn plugin_trust_remove(&self, public_key: String) -> anyhow::Result<Vec<crate::plugin_trust::TrustedKey>> {
+        crate::plugin_trust::TrustStore::load().remove(&public_key)
     }
 
     pub fn uninstall_plugin(&self, name: String) -> anyhow::Result<Vec<types::PluginEntry>> {
         crate::plugin::uninstall_plugin(&name).map_err(|e| anyhow::anyhow!(e))?;
+        // WI-258: drop the plugin's host-managed widget state. Fail-soft — a
+        // cleanup error must not block the uninstall (files are already gone).
+        {
+            let inner = self.inner.blocking_lock();
+            if let Some(inner) = inner.as_ref() {
+                if let Err(e) = inner.host_store.widget_state_delete_for_plugin(&name) {
+                    tracing::warn!(plugin = %name, error = %e, "widget state cleanup failed on uninstall");
+                }
+            }
+        }
         self.skill_runtime.scan_default_dirs();
         Ok(self.list_plugins())
+    }
+
+    /// WI-261: update an installed plugin from its recorded source. `dry_run`
+    /// previews the change summary without touching the install; applying
+    /// re-locks the SHA and rescans skills. Widget state is preserved.
+    pub fn update_plugin(&self, name: String, dry_run: bool) -> anyhow::Result<types::PluginUpdateOutcome> {
+        let out = crate::plugin::update_plugin(&name, dry_run)?;
+        if !dry_run {
+            self.skill_runtime.scan_default_dirs();
+        }
+        let e = out.entry;
+        Ok(types::PluginUpdateOutcome {
+            plugin: types::PluginEntry {
+                name: e.name,
+                description: e.description,
+                version: e.version,
+                skills: e.skills,
+                ui: e.ui.map(|ui| types::PluginUiEntry {
+                    entry: ui.entry,
+                    tabs: ui
+                        .tabs
+                        .into_iter()
+                        .map(|t| types::PluginUiTab {
+                            id: t.id,
+                            title: t.title,
+                            titles: t.titles,
+                        })
+                        .collect(),
+                    permissions: ui.permissions,
+                    theme: ui.theme,
+                    icon: ui.icon,
+                    background: ui.background,
+                    max_permission_preset: ui.max_permission_preset,
+                    signature: ui.signature,
+                    net: ui.net.map(|net| types::PluginNetEntry { allow: net.allow }),
+                    local_engine: ui.local_engine.map(|le| types::LocalEngineEntry {
+                        port: le.port,
+                        health_path: le.health_path,
+                        start_command: le.start_command,
+                    }),
+                }),
+                source_url: e.source_url,
+                resolved_sha: e.resolved_sha,
+                source_subdir: e.source_subdir,
+                installed_at: e.installed_at,
+                signature_status: e.signature_status,
+                content_fingerprint: e.content_fingerprint,
+            },
+            old_sha: out.old_sha,
+            new_sha: out.new_sha,
+            changes: out
+                .changes
+                .into_iter()
+                .map(|c| types::PluginFileChange { path: c.path, kind: c.kind })
+                .collect(),
+        })
+    }
+
+    // ── WI-264: plugin marketplaces ──
+
+    pub fn marketplace_add(&self, url: String) -> anyhow::Result<crate::plugin_market::MarketplaceListing> {
+        crate::plugin_market::marketplace_add(&url)
+    }
+
+    /// WI-269: refresh one marketplace's cached index (HEAD); fail-soft offline.
+    pub fn marketplace_refresh(&self, name: String) -> anyhow::Result<crate::plugin_market::MarketplaceListing> {
+        crate::plugin_market::marketplace_refresh(&name)
+    }
+
+    pub fn marketplace_list(&self) -> anyhow::Result<Vec<crate::plugin_market::MarketplaceListing>> {
+        crate::plugin_market::marketplace_list()
+    }
+
+    pub fn marketplace_remove(&self, name: String) -> anyhow::Result<Vec<crate::plugin_market::MarketplaceListing>> {
+        crate::plugin_market::marketplace_remove(&name)
+    }
+
+    /// Installs through the regular plugin path (SHA-locked); rescans skills like `install_plugin`.
+    pub fn marketplace_install(&self, marketplace: String, plugin: String) -> anyhow::Result<types::PluginEntry> {
+        let entry = crate::plugin_market::marketplace_install(&marketplace, &plugin)?;
+        self.skill_runtime.scan_default_dirs();
+        Ok(types::PluginEntry {
+            name: entry.name,
+            description: entry.description,
+            version: entry.version,
+            skills: entry.skills,
+            ui: entry.ui.map(|ui| types::PluginUiEntry {
+                entry: ui.entry,
+                tabs: ui
+                    .tabs
+                    .into_iter()
+                    .map(|t| types::PluginUiTab {
+                        id: t.id,
+                        title: t.title,
+                        titles: t.titles,
+                    })
+                    .collect(),
+                permissions: ui.permissions,
+                theme: ui.theme,
+                icon: ui.icon,
+                background: ui.background,
+                max_permission_preset: ui.max_permission_preset,
+                signature: ui.signature,
+                net: ui.net.map(|net| types::PluginNetEntry { allow: net.allow }),
+                local_engine: ui.local_engine.map(|e| types::LocalEngineEntry {
+                    port: e.port,
+                    health_path: e.health_path,
+                    start_command: e.start_command,
+                }),
+            }),
+            source_url: entry.source_url,
+            resolved_sha: entry.resolved_sha,
+            source_subdir: entry.source_subdir,
+            installed_at: entry.installed_at,
+            signature_status: entry.signature_status,
+            content_fingerprint: entry.content_fingerprint,
+        })
     }
 }

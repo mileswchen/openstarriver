@@ -17,7 +17,7 @@ use starriver_protocol::permission::{
     PERM_PLUGINS_WRITE, PERM_PROJECT_WRITE, PERM_REVIEW_START, PERM_SCHEDULED_READ,
     PERM_SCHEDULED_WRITE, PERM_SESSION_EXECUTE, PERM_SESSION_READ, PERM_SESSION_WRITE,
     PERM_SKILLS_READ, PERM_SKILLS_WRITE, PERM_TASK_READ, PERM_TASK_RUN, PERM_TOOL_CALL,
-    PERM_TOOLS_READ, PERM_WORKSPACES_READ, PERM_WORKSPACES_WRITE,
+    PERM_TOOLS_READ, PERM_WIDGET_STATE, PERM_WORKSPACES_READ, PERM_WORKSPACES_WRITE,
 };
 use starriver_protocol::schema::{
     any_schema, array_schema, boolean_schema, integer_schema, number_schema, object, string_schema,
@@ -99,7 +99,14 @@ pub fn build() -> MethodRegistry<HostRuntime> {
         plugin_task_messages(),
         plugin_task_cancel(),
         plugin_task_approve(),
+        plugin_task_pending_approvals(),
+        plugin_task_subscribe(),
         plugin_task_list(),
+        // ── Widget state (WI-258): host-managed plugin UI state ──
+        widget_state_set(),
+        widget_state_get(),
+        widget_state_delete(),
+        widget_state_list(),
         agents_list(),
         agents_scan(),
         agents_create(),
@@ -121,6 +128,15 @@ pub fn build() -> MethodRegistry<HostRuntime> {
         plugins_list(),
         plugins_install(),
         plugins_uninstall(),
+        plugins_update(),
+        plugins_trust_list(),
+        plugins_trust_add(),
+        plugins_trust_remove(),
+        plugins_marketplace_add(),
+        plugins_marketplace_refresh(),
+        plugins_marketplace_list(),
+        plugins_marketplace_remove(),
+        plugins_marketplace_install(),
         models_list(),
         models_providers_list(),
         models_add(),
@@ -1082,6 +1098,10 @@ fn plugin_task_api_err(e: starriver_host::plugin_task::PluginTaskError) -> ApiEr
         E::Forbidden(m) => ApiError::forbidden(m),
         E::NotFound(m) => ApiError::new("NOT_FOUND", m),
         E::InvalidParams(m) => ApiError::invalid_params(m),
+        E::QueueFull(depth) => ApiError::new(
+            "QUEUE_FULL",
+            format!("task queue is full ({depth} pending)"),
+        ),
         E::Host(e) => {
             let msg = e.to_string();
             if let Some(rest) = msg.strip_prefix("SESSION_BUSY:") {
@@ -1115,15 +1135,21 @@ fn plugin_task_run() -> MethodSpec<HostRuntime> {
             &["plugin", "task"],
         ),
         object(
-            &[("runId", string_schema()), ("subscription", string_schema())],
-            &["runId", "subscription"],
+            &[
+                ("runId", string_schema()),
+                ("subscription", string_schema()),
+                ("queued", boolean_schema()),
+                ("queuePosition", integer_schema()),
+                ("queueId", string_schema()),
+            ],
+            &["runId", "queued"],
         ),
         &[PERM_TASK_RUN],
         true,
         |call: HostCall<'_>| {
             let plugin = required_string(&call.params, "plugin")?;
             let task = required_string(&call.params, "task")?;
-            let (run_id, receiver) = call
+            let outcome = call
                 .host
                 .plugin_task_run(
                     plugin,
@@ -1135,8 +1161,23 @@ fn plugin_task_run() -> MethodSpec<HostRuntime> {
                     optional_string(&call.params, "clientRequestId"),
                 )
                 .map_err(plugin_task_api_err)?;
-            let subscription = call.host.spawn_event_relay(receiver, call.emit.clone());
-            Ok(json!({ "runId": run_id, "subscription": subscription }))
+            // WI-257: a started run relays execute's receiver; a queued run
+            // relays the run's live tap (same broadcast) when present. A queued
+            // run with no tap omits subscription (caller uses pluginTask.subscribe).
+            let subscription = outcome
+                .receiver
+                .map(|rx| call.host.spawn_event_relay(rx, call.emit.clone()));
+            let mut result = json!({ "runId": outcome.run_id, "queued": outcome.queued });
+            if let Some(sub) = subscription {
+                result["subscription"] = json!(sub);
+            }
+            if let Some(pos) = outcome.queue_position {
+                result["queuePosition"] = json!(pos);
+            }
+            if let Some(qid) = outcome.queue_id {
+                result["queueId"] = json!(qid);
+            }
+            Ok(result)
         },
     )
 }
@@ -1255,6 +1296,11 @@ fn plugin_task_messages() -> MethodSpec<HostRuntime> {
 /// URL-level authority is the manifest `net.allow` grant, re-validated per
 /// hop with SSRF defenses (private-IP block, redirect re-check, rate limit).
 /// Error codes: NET_* / PLUGIN_ORIGIN_REQUIRED.
+/// WI-262: `downloadTo` switches to download mode — a GET-only stream to the
+/// plugin's downloads/ workspace (caller-named relative path, atomic
+/// same-name replace), returning { mode, status, path, bytes, sha256, url,
+/// durationMs }. `maxBytes` lowers the 64MB default (hard clamp 256MB).
+/// Without `downloadTo` the memory channel is byte-identical (2MB cap).
 fn plugin_task_proxy_fetch() -> MethodSpec<HostRuntime> {
     MethodSpec::new(
         "pluginTask.proxyFetch",
@@ -1266,6 +1312,8 @@ fn plugin_task_proxy_fetch() -> MethodSpec<HostRuntime> {
                 ("headers", any_schema()),
                 ("body", string_schema()),
                 ("timeoutMs", integer_schema()),
+                ("downloadTo", string_schema()),
+                ("maxBytes", integer_schema()),
             ],
             &["plugin", "url"],
         ),
@@ -1283,12 +1331,21 @@ fn plugin_task_proxy_fetch() -> MethodSpec<HostRuntime> {
                 .cloned();
             let body = optional_string(&call.params, "body");
             let timeout_ms = optional_u32(&call.params, "timeoutMs").map(u64::from);
-            let outcome = call
-                .host
-                .plugin_proxy_fetch(plugin.clone(), url, method, headers, body, timeout_ms)
-                .map_err(|e| {
-                    ApiError::with_data(e.code, e.message.clone(), json!({ "plugin": plugin }))
-                })?;
+            let net_err = |e: starriver_host::plugin_net::PluginNetError| {
+                ApiError::with_data(e.code, e.message.clone(), json!({ "plugin": plugin }))
+            };
+            let outcome = if let Some(download_to) = optional_string(&call.params, "downloadTo") {
+                let max_bytes = call.params.get("maxBytes").and_then(Value::as_u64);
+                call.host
+                    .plugin_proxy_fetch_download(
+                        plugin.clone(), url, download_to, method, headers, body, timeout_ms, max_bytes,
+                    )
+                    .map_err(net_err)?
+            } else {
+                call.host
+                    .plugin_proxy_fetch(plugin.clone(), url, method, headers, body, timeout_ms)
+                    .map_err(net_err)?
+            };
             Ok(outcome)
         },
     )
@@ -1327,7 +1384,8 @@ fn plugin_task_net_policy() -> MethodSpec<HostRuntime> {
     )
 }
 
-/// Plugin platform P2: cancel a run's active turn.
+/// Plugin platform P2: cancel a run's active turn. WI-257: also withdraws any
+/// queued (not-yet-started) tasks, reported as `cancelledQueued`.
 fn plugin_task_cancel() -> MethodSpec<HostRuntime> {
     MethodSpec::new(
         "pluginTask.cancel",
@@ -1335,17 +1393,26 @@ fn plugin_task_cancel() -> MethodSpec<HostRuntime> {
             &[("plugin", string_schema()), ("runId", string_schema())],
             &["plugin", "runId"],
         ),
-        object(&[("cancelled", boolean_schema())], &["cancelled"]),
+        object(
+            &[
+                ("cancelled", boolean_schema()),
+                ("cancelledQueued", integer_schema()),
+            ],
+            &["cancelled", "cancelledQueued"],
+        ),
         &[PERM_TASK_RUN],
         false,
         |call: HostCall<'_>| {
             let plugin = required_string(&call.params, "plugin")?;
             let run_id = required_string(&call.params, "runId")?;
-            let cancelled = call
+            let outcome = call
                 .host
                 .plugin_task_cancel(plugin, run_id)
                 .map_err(plugin_task_api_err)?;
-            Ok(json!({ "cancelled": cancelled }))
+            Ok(json!({
+                "cancelled": outcome.cancelled,
+                "cancelledQueued": outcome.cancelled_queued,
+            }))
         },
     )
 }
@@ -1391,6 +1458,83 @@ fn plugin_task_approve() -> MethodSpec<HostRuntime> {
     )
 }
 
+/// WI-256: the run's pending approvals — ownership-gated read-only projection
+/// so a rebuilt plugin frame can re-render approval cards it lost when the
+/// iframe was unmounted. Decisions still go through `pluginTask.approve`
+/// (host arbitrates). Empty list is a normal state, not an error.
+fn plugin_task_pending_approvals() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "pluginTask.pendingApprovals",
+        object(
+            &[("plugin", string_schema()), ("runId", string_schema())],
+            &["plugin", "runId"],
+        ),
+        object(
+            &[("approvals", array_schema(any_schema()))],
+            &["approvals"],
+        ),
+        &[PERM_TASK_READ],
+        false,
+        |call: HostCall<'_>| {
+            let plugin = required_string(&call.params, "plugin")?;
+            let run_id = required_string(&call.params, "runId")?;
+            let approvals = call
+                .host
+                .plugin_task_pending_approvals(plugin, run_id)
+                .map_err(plugin_task_api_err)?;
+            Ok(json!({
+                "approvals": approvals.iter().map(|a| json!({
+                    "requestId": a.request_id,
+                    "toolName": a.tool_name,
+                    "callId": a.call_id,
+                    "reason": a.reason,
+                    "arguments": a.arguments,
+                    "argumentsTruncated": a.arguments_truncated,
+                    "askedAt": a.asked_at,
+                })).collect::<Vec<_>>(),
+            }))
+        },
+    )
+}
+
+/// WI-256: re-attach to a run's live event stream after the plugin frame was
+/// rebuilt (tab switch). Returns `active` plus a fresh `subscription` when the
+/// turn is still running; `active:false` (no subscription) once it ended.
+/// Events missed while detached are reconciled by the caller via
+/// `pluginTask.messages` + `pluginTask.pendingApprovals` (durable/authoritative).
+/// The new subscription's seq restarts at 1 — seq is per-subscription and must
+/// never be compared across subscriptions.
+fn plugin_task_subscribe() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "pluginTask.subscribe",
+        object(
+            &[("plugin", string_schema()), ("runId", string_schema())],
+            &["plugin", "runId"],
+        ),
+        object(
+            &[("active", boolean_schema()), ("subscription", string_schema())],
+            &["active"],
+        ),
+        &[PERM_TASK_READ],
+        true,
+        |call: HostCall<'_>| {
+            let plugin = required_string(&call.params, "plugin")?;
+            let run_id = required_string(&call.params, "runId")?;
+            let (active, receiver) = call
+                .host
+                .plugin_task_subscribe(plugin, run_id)
+                .map_err(plugin_task_api_err)?;
+            match receiver {
+                Some(rx) => {
+                    let subscription = call.host.spawn_event_relay(rx, call.emit.clone());
+                    Ok(json!({ "active": active, "subscription": subscription }))
+                }
+                None => Ok(json!({ "active": active })),
+            }
+        },
+    )
+}
+
 /// Plugin platform P2: audit list of the calling plugin's retained runs.
 fn plugin_task_list() -> MethodSpec<HostRuntime> {
     MethodSpec::new(
@@ -1405,7 +1549,211 @@ fn plugin_task_list() -> MethodSpec<HostRuntime> {
                 .host
                 .plugin_task_list(plugin)
                 .map_err(plugin_task_api_err)?;
-            Ok(Value::Array(runs.iter().map(session_info_json).collect()))
+            // WI-257: surface each run's pending-task depth (queuedCount).
+            Ok(Value::Array(
+                runs.iter()
+                    .map(|s| {
+                        let mut v = session_info_json(s);
+                        v["queuedCount"] = json!(call.host.plugin_task_queued_count(&s.id));
+                        v
+                    })
+                    .collect(),
+            ))
+        },
+    )
+}
+
+/// WI-258: map widget-state facade errors to stable wire codes.
+fn widget_state_api_err(e: starriver_host::widget_state::WidgetStateError) -> ApiError {
+    use starriver_host::widget_state::WidgetStateError as E;
+    match e {
+        E::InvalidParams(m) => ApiError::invalid_params(m),
+        E::ValueTooLarge(bytes) => ApiError::new(
+            "STATE_VALUE_TOO_LARGE",
+            format!("value too large ({bytes} bytes)"),
+        ),
+        E::Quota { used, limit } => ApiError::new(
+            "STATE_QUOTA",
+            format!("plugin state quota exceeded ({used}/{limit} bytes)"),
+        ),
+        E::Host(e) => ApiError::internal(e.to_string()),
+    }
+}
+
+/// WI-258: resolve the authoritative plugin identity for a widget-state call.
+/// A plugin-scoped caller is pinned to its scope name (a mismatched `plugin`
+/// param is FORBIDDEN); the builtin shell path (the bridge) supplies the
+/// bridge-overwritten `params.plugin`. Never trust a raw frame claim.
+fn widget_state_caller_plugin(call: &HostCall<'_>) -> Result<String, ApiError> {
+    if let Some(caller) = call.caller {
+        if let Some(name) = caller.scope.strip_prefix("plugin:") {
+            if let Some(claimed) = optional_string(&call.params, "plugin") {
+                if claimed != name {
+                    return Err(ApiError::forbidden(format!(
+                        "plugin `{claimed}` cannot act as `{name}`"
+                    )));
+                }
+            }
+            return Ok(name.to_string());
+        }
+    }
+    required_string(&call.params, "plugin")
+}
+
+/// WI-258: upsert one widget-state value (quota-enforced, host-persisted).
+fn widget_state_set() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "widgetState.set",
+        object(
+            &[
+                ("plugin", string_schema()),
+                ("surface", string_schema()),
+                ("sessionId", string_schema()),
+                ("key", string_schema()),
+                ("value", any_schema()),
+            ],
+            &["key", "value"],
+        ),
+        object(
+            &[("ok", boolean_schema()), ("bytes", integer_schema())],
+            &["ok", "bytes"],
+        ),
+        &[PERM_WIDGET_STATE],
+        false,
+        |call: HostCall<'_>| {
+            let plugin = widget_state_caller_plugin(&call)?;
+            let surface = optional_string(&call.params, "surface").unwrap_or_default();
+            let session_id = optional_string(&call.params, "sessionId").unwrap_or_default();
+            let key = required_string(&call.params, "key")?;
+            let value = call
+                .params
+                .get("value")
+                .cloned()
+                .ok_or_else(|| ApiError::invalid_params("value is required"))?;
+            let bytes = call
+                .host
+                .widget_state_set(plugin, surface, session_id, key, value)
+                .map_err(widget_state_api_err)?;
+            Ok(json!({ "ok": true, "bytes": bytes }))
+        },
+    )
+}
+
+/// WI-258: read one widget-state value (`value:null` when absent).
+fn widget_state_get() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "widgetState.get",
+        object(
+            &[
+                ("plugin", string_schema()),
+                ("surface", string_schema()),
+                ("sessionId", string_schema()),
+                ("key", string_schema()),
+            ],
+            &["key"],
+        ),
+        object(
+            &[("value", any_schema()), ("updatedAt", any_schema())],
+            &["value", "updatedAt"],
+        ),
+        &[PERM_WIDGET_STATE],
+        false,
+        |call: HostCall<'_>| {
+            let plugin = widget_state_caller_plugin(&call)?;
+            let surface = optional_string(&call.params, "surface").unwrap_or_default();
+            let session_id = optional_string(&call.params, "sessionId").unwrap_or_default();
+            let key = required_string(&call.params, "key")?;
+            let row = call
+                .host
+                .widget_state_get(plugin, surface, session_id, key)
+                .map_err(widget_state_api_err)?;
+            match row {
+                Some((value, updated_at)) => Ok(json!({ "value": value, "updatedAt": updated_at })),
+                None => Ok(json!({ "value": Value::Null, "updatedAt": Value::Null })),
+            }
+        },
+    )
+}
+
+/// WI-258: delete one widget-state value (idempotent).
+fn widget_state_delete() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "widgetState.delete",
+        object(
+            &[
+                ("plugin", string_schema()),
+                ("surface", string_schema()),
+                ("sessionId", string_schema()),
+                ("key", string_schema()),
+            ],
+            &["key"],
+        ),
+        object(&[("ok", boolean_schema())], &["ok"]),
+        &[PERM_WIDGET_STATE],
+        false,
+        |call: HostCall<'_>| {
+            let plugin = widget_state_caller_plugin(&call)?;
+            let surface = optional_string(&call.params, "surface").unwrap_or_default();
+            let session_id = optional_string(&call.params, "sessionId").unwrap_or_default();
+            let key = required_string(&call.params, "key")?;
+            call.host
+                .widget_state_delete(plugin, surface, session_id, key)
+                .map_err(widget_state_api_err)?;
+            Ok(json!({ "ok": true }))
+        },
+    )
+}
+
+/// WI-258: list widget-state key metadata (no value payloads).
+fn widget_state_list() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "widgetState.list",
+        object(
+            &[
+                ("plugin", string_schema()),
+                ("surface", string_schema()),
+                ("sessionId", string_schema()),
+            ],
+            &[],
+        ),
+        object(
+            &[(
+                "keys",
+                array_schema(object(
+                    &[
+                        ("key", string_schema()),
+                        ("surface", string_schema()),
+                        ("sessionId", string_schema()),
+                        ("bytes", integer_schema()),
+                        ("updatedAt", integer_schema()),
+                    ],
+                    &["key", "surface", "sessionId", "bytes", "updatedAt"],
+                )),
+            )],
+            &["keys"],
+        ),
+        &[PERM_WIDGET_STATE],
+        false,
+        |call: HostCall<'_>| {
+            let plugin = widget_state_caller_plugin(&call)?;
+            let surface = optional_string(&call.params, "surface");
+            let session_id = optional_string(&call.params, "sessionId");
+            let rows = call
+                .host
+                .widget_state_list(plugin, surface, session_id)
+                .map_err(widget_state_api_err)?;
+            Ok(json!({
+                "keys": rows
+                    .iter()
+                    .map(|r| json!({
+                        "key": r.key,
+                        "surface": r.surface,
+                        "sessionId": r.session_id,
+                        "bytes": r.bytes,
+                        "updatedAt": r.updated_at,
+                    }))
+                    .collect::<Vec<_>>()
+            }))
         },
     )
 }
@@ -2877,16 +3225,24 @@ fn jobs_task_run_history() -> MethodSpec<HostRuntime> {
 fn plugins_install() -> MethodSpec<HostRuntime> {
     MethodSpec::new(
         "plugins.install",
-        object(&[("source", string_schema())], &["source"]),
+        object(&[("source", string_schema()), ("sourceSubdir", string_schema()), ("dryRun", boolean_schema())], &["source"]),
         any_schema(),
         &[PERM_PLUGINS_WRITE],
         false,
         |call: HostCall<'_>| {
             let source = required_string(&call.params, "source")?;
-            let plugin = call
-                .host
-                .install_plugin(source)
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+            // WI-272: optional monorepo subdirectory; the host validates it
+            // (is_safe_relative) and records it so update keeps resolving it.
+            let subdir = optional_string(&call.params, "sourceSubdir");
+            // WI-268: dryRun resolves + assesses the manifest signature without
+            // installing, so the confirm dialog can show the signature status.
+            let dry_run = call.params["dryRun"].as_bool().unwrap_or(false);
+            let plugin = if dry_run {
+                call.host.install_plugin_preview_from(source, subdir)
+            } else {
+                call.host.install_plugin_from(source, subdir)
+            }
+            .map_err(|e| ApiError::internal(e.to_string()))?;
             Ok(plugin_entry_json(&plugin))
         },
     )
@@ -2908,6 +3264,203 @@ fn plugins_uninstall() -> MethodSpec<HostRuntime> {
             Ok(Value::Array(
                 plugins.iter().map(plugin_entry_json).collect(),
             ))
+        },
+    )
+}
+
+/// WI-261: explicit update channel. `dryRun` previews the file-level change
+/// summary (old/new SHA included) without touching the install; applying
+/// re-locks the SHA and preserves widget state (unlike uninstall+reinstall).
+fn plugins_update() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "plugins.update",
+        object(
+            &[("name", string_schema()), ("dryRun", boolean_schema())],
+            &["name"],
+        ),
+        object(
+            &[
+                ("plugin", any_schema()),
+                ("oldSha", any_schema()),
+                ("newSha", any_schema()),
+                ("changes", array_schema(any_schema())),
+            ],
+            &["plugin", "changes"],
+        ),
+        &[PERM_PLUGINS_WRITE],
+        false,
+        |call: HostCall<'_>| {
+            let name = required_string(&call.params, "name")?;
+            let dry_run = call.params["dryRun"].as_bool().unwrap_or(false);
+            let out = call
+                .host
+                .update_plugin(name, dry_run)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            Ok(json!({
+                "plugin": plugin_entry_json(&out.plugin),
+                "oldSha": out.old_sha,
+                "newSha": out.new_sha,
+                "changes": out.changes.iter().map(|c| json!({ "path": c.path, "kind": c.kind })).collect::<Vec<_>>(),
+            }))
+        },
+    )
+}
+
+/// WI-268: list the user's trusted plugin signing keys.
+fn plugins_trust_list() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "plugins.trust.list",
+        object(&[], &[]),
+        array_schema(any_schema()),
+        &[PERM_PLUGINS_READ],
+        false,
+        |call: HostCall<'_>| {
+            Ok(Value::Array(
+                call.host.plugin_trust_list().iter().map(trusted_key_json).collect(),
+            ))
+        },
+    )
+}
+
+/// WI-268: import a trusted signing key (base64 ed25519 public key + optional label).
+fn plugins_trust_add() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "plugins.trust.add",
+        object(&[("publicKey", string_schema()), ("label", string_schema())], &["publicKey"]),
+        array_schema(any_schema()),
+        &[PERM_PLUGINS_WRITE],
+        false,
+        |call: HostCall<'_>| {
+            let public_key = required_string(&call.params, "publicKey")?;
+            let label = call.params["label"].as_str().map(String::from);
+            let keys = call
+                .host
+                .plugin_trust_add(public_key, label)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            Ok(Value::Array(keys.iter().map(trusted_key_json).collect()))
+        },
+    )
+}
+
+/// WI-268: remove a trusted signing key.
+fn plugins_trust_remove() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "plugins.trust.remove",
+        object(&[("publicKey", string_schema())], &["publicKey"]),
+        array_schema(any_schema()),
+        &[PERM_PLUGINS_WRITE],
+        false,
+        |call: HostCall<'_>| {
+            let public_key = required_string(&call.params, "publicKey")?;
+            let keys = call
+                .host
+                .plugin_trust_remove(public_key)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            Ok(Value::Array(keys.iter().map(trusted_key_json).collect()))
+        },
+    )
+}
+
+fn trusted_key_json(k: &starriver_host::plugin_trust::TrustedKey) -> Value {
+    json!({ "publicKey": k.public_key, "label": k.label, "addedAt": k.added_at })
+}
+
+/// WI-264: marketplace failures carry stable codes (`MARKETPLACE_INVALID` /
+/// `MARKETPLACE_NOT_FOUND`); git/IO failures pass through as internal.
+fn marketplace_error(e: anyhow::Error) -> ApiError {
+    match e.downcast_ref::<starriver_host::plugin_market::MarketplaceError>() {
+        Some(me) => ApiError::new(me.code, me.message.clone()),
+        None => ApiError::internal(e.to_string()),
+    }
+}
+
+fn marketplace_json(l: &starriver_host::plugin_market::MarketplaceListing) -> Value {
+    serde_json::to_value(l).unwrap_or(Value::Null)
+}
+
+/// WI-264: add (or refresh — same name) a marketplace: a git repo whose root
+/// holds `marketplace.json`. The clone is cached; the returned listing carries
+/// the index SHA every subdirectory install pins to.
+fn plugins_marketplace_add() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "plugins.marketplaceAdd",
+        object(&[("url", string_schema())], &["url"]),
+        any_schema(),
+        &[PERM_PLUGINS_WRITE],
+        false,
+        |call: HostCall<'_>| {
+            let url = required_string(&call.params, "url")?;
+            let listing = call.host.marketplace_add(url).map_err(marketplace_error)?;
+            Ok(marketplace_json(&listing))
+        },
+    )
+}
+
+/// WI-269: refresh one marketplace's cached index from HEAD (network); the
+/// renderer fires this for stale caches and ignores offline failures.
+fn plugins_marketplace_refresh() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "plugins.marketplaceRefresh",
+        object(&[("name", string_schema())], &["name"]),
+        any_schema(),
+        &[PERM_PLUGINS_WRITE],
+        false,
+        |call: HostCall<'_>| {
+            let name = required_string(&call.params, "name")?;
+            let listing = call.host.marketplace_refresh(name).map_err(marketplace_error)?;
+            Ok(marketplace_json(&listing))
+        },
+    )
+}
+
+/// WI-264: list added marketplaces from the cached clones (no network), each
+/// plugin flagged with installed state + locked SHA.
+fn plugins_marketplace_list() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "plugins.marketplaceList",
+        object(&[], &[]),
+        array_schema(any_schema()),
+        &[PERM_PLUGINS_READ],
+        false,
+        |call: HostCall<'_>| {
+            let listings = call.host.marketplace_list().map_err(marketplace_error)?;
+            Ok(Value::Array(listings.iter().map(marketplace_json).collect()))
+        },
+    )
+}
+
+/// WI-264: drop a marketplace's record + cached clone; installed plugins stay.
+fn plugins_marketplace_remove() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "plugins.marketplaceRemove",
+        object(&[("name", string_schema())], &["name"]),
+        array_schema(any_schema()),
+        &[PERM_PLUGINS_WRITE],
+        false,
+        |call: HostCall<'_>| {
+            let name = required_string(&call.params, "name")?;
+            let listings = call.host.marketplace_remove(name).map_err(marketplace_error)?;
+            Ok(Value::Array(listings.iter().map(marketplace_json).collect()))
+        },
+    )
+}
+
+/// WI-264: one-click install through the regular (SHA-locked) plugin path.
+fn plugins_marketplace_install() -> MethodSpec<HostRuntime> {
+    MethodSpec::new(
+        "plugins.marketplaceInstall",
+        object(&[("marketplace", string_schema()), ("plugin", string_schema())], &["marketplace", "plugin"]),
+        any_schema(),
+        &[PERM_PLUGINS_WRITE],
+        false,
+        |call: HostCall<'_>| {
+            let marketplace = required_string(&call.params, "marketplace")?;
+            let plugin = required_string(&call.params, "plugin")?;
+            let plugin = call
+                .host
+                .marketplace_install(marketplace, plugin)
+                .map_err(marketplace_error)?;
+            Ok(plugin_entry_json(&plugin))
         },
     )
 }
@@ -3534,7 +4087,7 @@ fn agent_info_json(a: &types::AgentInfo) -> Value {
     })
 }
 
-fn plugin_entry_json(p: &types::PluginEntry) -> Value {
+pub fn plugin_entry_json(p: &types::PluginEntry) -> Value {
     let ui = p.ui.as_ref().map(|ui| {
         let entry_url = format!("starriver-plugin://{}/ui/{}", p.name, ui.entry);
         let theme_css = ui.theme.as_deref().and_then(|theme| {
@@ -3582,6 +4135,9 @@ fn plugin_entry_json(p: &types::PluginEntry) -> Value {
             "iconSvg": icon_svg,
             "background": ui.background,
             "maxPermissionPreset": ui.max_permission_preset,
+            // WI-255: loopback engine declaration (null ⇒ no engine channel;
+            // the Electron proxy + per-plugin CSP read the same manifest).
+            "localEngine": ui.local_engine,
         })
     });
     json!({
@@ -3591,7 +4147,14 @@ fn plugin_entry_json(p: &types::PluginEntry) -> Value {
         "skills": p.skills,
         "ui": ui,
         "sourceUrl": p.source_url,
+        "resolvedSha": p.resolved_sha,
+        // WI-272: monorepo subdirectory the plugin lives in (null for whole-repo / local).
+        "sourceSubdir": p.source_subdir,
         "installedAt": p.installed_at,
+        // WI-268: manifest signature status (unsigned/signed-trusted/signed-untrusted).
+        "signatureStatus": p.signature_status,
+        // WI-270: local-source content fingerprint (null for git sources).
+        "contentFingerprint": p.content_fingerprint,
     })
 }
 
@@ -3709,6 +4272,8 @@ mod tests {
             background: false,
             max_permission_preset: None,
             net: None,
+            local_engine: None,
+            signature: None,
         };
         let entry = types::PluginEntry {
             name: "icon-probe-test".into(),
@@ -3717,7 +4282,11 @@ mod tests {
             skills: vec![],
             ui: Some(ui),
             source_url: String::new(),
+            resolved_sha: None,
+            source_subdir: None,
             installed_at: String::new(),
+            signature_status: None,
+            content_fingerprint: None,
         };
         let out = plugin_entry_json(&entry);
         let ui_json = out["ui"].as_object().unwrap();
@@ -3756,9 +4325,15 @@ mod tests {
                     background: false,
                     max_permission_preset: None,
                     net: None,
+                    local_engine: None,
+                    signature: None,
                 }),
                 source_url: String::new(),
+                resolved_sha: None,
+                source_subdir: None,
                 installed_at: String::new(),
+                signature_status: None,
+                content_fingerprint: None,
             }
         };
 
@@ -3796,9 +4371,15 @@ mod tests {
                 background,
                 max_permission_preset: None,
                 net: None,
+                local_engine: None,
+                signature: None,
             }),
             source_url: String::new(),
+            resolved_sha: None,
+            source_subdir: None,
             installed_at: String::new(),
+            signature_status: None,
+            content_fingerprint: None,
         };
         assert_eq!(plugin_entry_json(&make(true))["ui"]["background"], json!(true));
         assert_eq!(plugin_entry_json(&make(false))["ui"]["background"], json!(false));
@@ -3807,6 +4388,244 @@ mod tests {
         let mut capped = make(true);
         capped.ui.as_mut().unwrap().max_permission_preset = Some("auto".into());
         assert_eq!(plugin_entry_json(&capped)["ui"]["maxPermissionPreset"], json!("auto"));
+    }
+
+    /// WI-268: the manifest signature status rides plugins.list so the shell
+    /// can badge unsigned / signed-trusted / signed-untrusted plugins.
+    #[test]
+    fn plugin_entry_json_delivers_signature_status() {
+        let mut entry = types::PluginEntry {
+            name: "sig-probe".into(),
+            description: String::new(),
+            version: String::new(),
+            skills: vec![],
+            ui: None,
+            source_url: String::new(),
+            resolved_sha: None,
+            source_subdir: None,
+            installed_at: String::new(),
+            signature_status: Some("signed-trusted".into()),
+            content_fingerprint: None,
+        };
+        assert_eq!(plugin_entry_json(&entry)["signatureStatus"], json!("signed-trusted"));
+        entry.signature_status = None;
+        assert_eq!(plugin_entry_json(&entry)["signatureStatus"], json!(null));
+    }
+
+    /// WI-255: the localEngine declaration rides plugins.list so the shell can
+    /// show install consent; absent ⇒ null (no engine channel, legacy CSP).
+    #[test]
+    fn plugin_entry_json_delivers_local_engine() {
+        let mut entry = types::PluginEntry {
+            name: "engine-probe".into(),
+            description: String::new(),
+            version: String::new(),
+            skills: vec![],
+            ui: Some(types::PluginUiEntry {
+                entry: "index.html".into(),
+                tabs: vec![],
+                permissions: vec![],
+                theme: None,
+                icon: None,
+                background: false,
+                max_permission_preset: None,
+                net: None,
+                local_engine: None,
+                signature: None,
+            }),
+            source_url: String::new(),
+            resolved_sha: None,
+            source_subdir: None,
+            installed_at: String::new(),
+            signature_status: None,
+            content_fingerprint: None,
+        };
+        assert_eq!(plugin_entry_json(&entry)["ui"]["localEngine"], json!(null));
+        entry.ui.as_mut().unwrap().local_engine = Some(types::LocalEngineEntry {
+            port: 8765,
+            health_path: Some("/health".into()),
+            start_command: None,
+        });
+        let ui = plugin_entry_json(&entry)["ui"].clone();
+        assert_eq!(ui["localEngine"]["port"], json!(8765));
+        assert_eq!(ui["localEngine"]["healthPath"], json!("/health"));
+        // startCommand absent ⇒ key omitted (skip_serializing_if).
+        assert!(ui["localEngine"].get("startCommand").is_none());
+    }
+
+    /// WI-272: plugin_entry_json exposes sourceSubdir (null for whole-repo/local).
+    #[test]
+    fn plugin_entry_json_delivers_source_subdir() {
+        let mut entry = types::PluginEntry {
+            name: "subdir-probe".into(),
+            description: String::new(),
+            version: String::new(),
+            skills: vec![],
+            ui: None,
+            source_url: String::new(),
+            resolved_sha: None,
+            source_subdir: None,
+            installed_at: String::new(),
+            signature_status: None,
+            content_fingerprint: None,
+        };
+        assert_eq!(plugin_entry_json(&entry)["sourceSubdir"], json!(null));
+        entry.source_subdir = Some("packages/demo".into());
+        assert_eq!(plugin_entry_json(&entry)["sourceSubdir"], json!("packages/demo"));
+    }
+
+    /// WI-272: plugins.install accepts sourceSubdir, records it on the entry,
+    /// rejects traversal, and keeps dryRun write-free. A local directory source
+    /// exercises the passthrough without network; a git repo (when available)
+    /// proves the subdir install still SHA-locks to the repo HEAD.
+    #[test]
+    fn plugins_install_source_subdir_passthrough_and_validation() {
+        let registry = build();
+        // Fresh HOME (leaked: the host's global log appender lives under it).
+        let home = tempfile::tempdir().expect("temp home");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("STARRIVER_DISABLE_KEYCHAIN", "1");
+        std::mem::forget(home);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("test.db");
+        let config = format!(
+            "version: 1\nmode: offline\ninference: {{ engines: [] }}\nagent: {{}}\nserver: {{ http: {{ enabled: false, bind: \"127.0.0.1:0\" }} }}\nsession: {{ db_path: \"{}\" }}\n",
+            db.display().to_string().replace('\\', "/")
+        );
+        let host = std::sync::Arc::new(starriver_host::HostRuntime::new(Some(config)).expect("host boots"));
+
+        // A local "monorepo" with one plugin in a subdirectory.
+        let repo = tempfile::tempdir().expect("repo");
+        std::fs::create_dir_all(repo.path().join("pkg")).unwrap();
+        std::fs::write(repo.path().join("pkg").join("SKILL.md"), "---\nname: subskill\n---\nbody\n").unwrap();
+        let source = repo.path().display().to_string();
+
+        // dryRun + subdir resolves the subdirectory but writes nothing.
+        let preview = registry
+            .dispatch(&host, &request_with_id("wi272-dry", "plugins.install", json!({ "source": source, "sourceSubdir": "pkg", "dryRun": true })), None, None)
+            .expect("dryRun install");
+        assert_eq!(preview.result.unwrap()["sourceSubdir"], json!("pkg"));
+        let listed = registry
+            .dispatch(&host, &request_with_id("wi272-list0", "plugins.list", json!({})), None, None)
+            .unwrap();
+        assert_eq!(listed.result, Some(json!([])), "dryRun must not install");
+
+        // Traversal subdir is rejected (host is_safe_relative), nothing written.
+        let bad = registry
+            .dispatch(&host, &request_with_id("wi272-bad", "plugins.install", json!({ "source": source, "sourceSubdir": "../evil" })), None, None)
+            .unwrap_err();
+        assert_eq!(bad.code, "INTERNAL");
+        assert!(bad.message.contains("subdir"), "{}", bad.message);
+
+        // Real install records sourceSubdir and surfaces it through plugins.list.
+        let ok = registry
+            .dispatch(&host, &request_with_id("wi272-ok", "plugins.install", json!({ "source": source, "sourceSubdir": "pkg" })), None, None)
+            .expect("subdir install");
+        let entry = ok.result.unwrap();
+        assert_eq!(entry["sourceSubdir"], json!("pkg"));
+        assert_eq!(entry["resolvedSha"], json!(null), "local source has no SHA");
+        assert!(entry["contentFingerprint"].is_string(), "local source carries a fingerprint");
+        let listed = registry
+            .dispatch(&host, &request_with_id("wi272-list1", "plugins.list", json!({})), None, None)
+            .unwrap();
+        assert_eq!(listed.result.unwrap()[0]["sourceSubdir"], json!("pkg"));
+
+        // Git source: the subdir install still locks to the repo HEAD sha.
+        if std::process::Command::new("git").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+            let grepo = tempfile::tempdir().expect("git repo");
+            std::fs::create_dir_all(grepo.path().join("pkg")).unwrap();
+            std::fs::write(grepo.path().join("pkg").join("SKILL.md"), "---\nname: gitsub\n---\nbody\n").unwrap();
+            let run = |args: &[&str]| {
+                assert!(std::process::Command::new("git").args(args).current_dir(grepo.path()).status().unwrap().success(), "git {args:?}");
+            };
+            run(&["init", "-q"]);
+            run(&["add", "."]);
+            run(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"]);
+            let sha = String::from_utf8(std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(grepo.path()).output().unwrap().stdout).unwrap().trim().to_string();
+            let url = format!("file://{}", grepo.path().display());
+            let git_ok = registry
+                .dispatch(&host, &request_with_id("wi272-git", "plugins.install", json!({ "source": url, "sourceSubdir": "pkg" })), None, None)
+                .expect("git subdir install");
+            let ge = git_ok.result.unwrap();
+            assert_eq!(ge["sourceSubdir"], json!("pkg"));
+            assert_eq!(ge["resolvedSha"], json!(sha), "subdir install locks to repo HEAD");
+        }
+
+        // Leave a CLEAN HOME for subsequent tests: this test installed plugins
+        // into HOME/.starriver, and a later host booting against that polluted
+        // HOME would load them. The host's global log appender lives under HOME,
+        // so leak a fresh tempdir (as the marketplace test does) rather than
+        // restore/delete the old one.
+        let clean = tempfile::tempdir().expect("clean home");
+        std::env::set_var("HOME", clean.path());
+        std::mem::forget(clean);
+    }
+
+    /// WI-264: the four marketplace methods are registered with the plugin
+    /// permission split (list=read, the rest=write), validate params through the
+    /// schema, and surface the host's stable `MARKETPLACE_*` codes — no network
+    /// needed: every probe here fails before any clone.
+    #[test]
+    fn marketplace_methods_permissions_validation_and_error_codes() {
+        use starriver_protocol::permission::CallerScope;
+
+        let registry = build();
+        for name in ["plugins.marketplaceAdd", "plugins.marketplaceList", "plugins.marketplaceRemove", "plugins.marketplaceInstall"] {
+            let spec = registry.get(name).unwrap_or_else(|| panic!("{name} registered"));
+            let perms = spec.permissions;
+            let expected: &[&str] = if name == "plugins.marketplaceList" { &[PERM_PLUGINS_READ] } else { &[PERM_PLUGINS_WRITE] };
+            assert_eq!(perms, expected, "{name}");
+        }
+
+        // Fresh HOME (leaked: the host's global log appender lives under it).
+        let home = tempfile::tempdir().expect("temp home");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("STARRIVER_DISABLE_KEYCHAIN", "1");
+        std::mem::forget(home);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db = dir.path().join("test.db");
+        let config = format!(
+            "version: 1\nmode: offline\ninference: {{ engines: [] }}\nagent: {{}}\nserver: {{ http: {{ enabled: false, bind: \"127.0.0.1:0\" }} }}\nsession: {{ db_path: \"{}\" }}\n",
+            db.display().to_string().replace('\\', "/")
+        );
+        let host = std::sync::Arc::new(starriver_host::HostRuntime::new(Some(config)).expect("host boots"));
+
+        // Permission gate: a plugin caller without plugins:read is FORBIDDEN.
+        let denied = CallerScope::plugin("demo", vec![]);
+        let err = registry
+            .dispatch(&host, &request_with_id("mk-denied", "plugins.marketplaceList", json!({})), Some(&denied), None)
+            .unwrap_err();
+        assert_eq!(err.code, "FORBIDDEN");
+        let reader = CallerScope::plugin("demo", vec![PERM_PLUGINS_READ.into()]);
+        let listed = registry
+            .dispatch(&host, &request_with_id("mk-list", "plugins.marketplaceList", json!({})), Some(&reader), None)
+            .unwrap();
+        assert_eq!(listed.result, Some(json!([])), "fresh HOME lists no marketplaces");
+
+        // Schema validation precedes the host.
+        let bad = registry
+            .dispatch(&host, &request_with_id("mk-bad", "plugins.marketplaceInstall", json!({ "marketplace": "m" })), None, None)
+            .unwrap_err();
+        assert_eq!(bad.code, "INVALID_PARAMS");
+
+        // Stable host codes surface unchanged.
+        let empty = registry
+            .dispatch(&host, &request_with_id("mk-empty", "plugins.marketplaceAdd", json!({ "url": "  " })), None, None)
+            .unwrap_err();
+        assert_eq!(empty.code, "MARKETPLACE_INVALID");
+        let gone = registry
+            .dispatch(&host, &request_with_id("mk-remove", "plugins.marketplaceRemove", json!({ "name": "ghost" })), None, None)
+            .unwrap_err();
+        assert_eq!(gone.code, "MARKETPLACE_NOT_FOUND");
+        let unknown = registry
+            .dispatch(&host, &request_with_id("mk-install", "plugins.marketplaceInstall", json!({ "marketplace": "ghost", "plugin": "x" })), None, None)
+            .unwrap_err();
+        assert_eq!(unknown.code, "MARKETPLACE_NOT_FOUND");
+        // An unreachable repository is a plain internal failure, not a marketplace code.
+        let io = registry
+            .dispatch(&host, &request_with_id("mk-io", "plugins.marketplaceAdd", json!({ "url": "file:///nonexistent/wi264.git" })), None, None)
+            .unwrap_err();
+        assert_eq!(io.code, "INTERNAL");
     }
 
     /// WI-31 regression: `settings.update` must accept a real patch object —
@@ -3866,6 +4685,8 @@ mod tests {
             "pluginTask.messages",
             "pluginTask.cancel",
             "pluginTask.approve",
+            "pluginTask.pendingApprovals",
+            "pluginTask.subscribe",
             "pluginTask.list",
             "agentPresets.list",
             "agents.list",
@@ -3884,6 +4705,11 @@ mod tests {
             "plugins.list",
             "plugins.install",
             "plugins.uninstall",
+            "plugins.update",
+            "plugins.marketplaceAdd",
+            "plugins.marketplaceList",
+            "plugins.marketplaceRemove",
+            "plugins.marketplaceInstall",
             "models.list",
             "models.providers.list",
             "models.add",
@@ -4488,6 +5314,10 @@ mod tests {
         let result = ok.result.unwrap();
         let run_id = result["runId"].as_str().expect("runId").to_string();
         assert!(result["subscription"].as_str().is_some());
+        // WI-257: a fresh run starts a turn (not queued); queue fields absent.
+        assert_eq!(result["queued"], json!(false));
+        assert!(result.get("queuePosition").is_none(), "{result:?}");
+        assert!(result.get("queueId").is_none(), "{result:?}");
         assert!(host.is_plugin_task_session(&run_id), "stamp must be synchronous");
 
         // Wait for the projection row (offline turn fails fast, log lands).
@@ -4570,6 +5400,51 @@ mod tests {
         assert!(msgs["messages"].is_array(), "{msgs:?}");
         assert!(msgs["total"].is_number());
         assert_eq!(msgs["hasMore"], json!(false));
+        // WI-256: pending approvals projection — empty is a normal state
+        // (the offline turn fails fast, nothing waits for a decision).
+        let pend = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "t-pend",
+                    "pluginTask.pendingApprovals",
+                    json!({ "plugin": "demo", "runId": run_id }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap();
+        assert_eq!(pend.result.unwrap()["approvals"], json!([]));
+        // WI-256: subscribe on an ended turn → active:false, no subscription.
+        // Block until the turn leaves the running set so the assertion is
+        // deterministic (the offline turn fails fast).
+        let _ = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "t-sub-wait",
+                    "pluginTask.wait",
+                    json!({ "plugin": "demo", "runId": run_id, "timeoutMs": 10000 }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap();
+        let sub = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "t-sub",
+                    "pluginTask.subscribe",
+                    json!({ "plugin": "demo", "runId": run_id }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap();
+        let sub = sub.result.unwrap();
+        assert_eq!(sub["active"], json!(false));
+        assert!(sub.get("subscription").is_none(), "{sub:?}");
         let runs = registry
             .dispatch(
                 &host,
@@ -4578,9 +5453,35 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(
-            runs.result.unwrap().as_array().unwrap().iter().any(|s| s["id"] == json!(run_id))
-        );
+        let runs = runs.result.unwrap();
+        let row = runs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == json!(run_id))
+            .expect("run row");
+        // WI-257: every audit row carries a numeric queuedCount; the ended
+        // turn has nothing pending.
+        assert!(row["queuedCount"].is_number(), "{row:?}");
+        assert_eq!(row["queuedCount"], json!(0));
+
+        // WI-257: cancel on an ended run reports both fields (no live turn,
+        // nothing queued) — the shape is stable regardless of turn state.
+        let cancel = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "t-cancel",
+                    "pluginTask.cancel",
+                    json!({ "plugin": "demo", "runId": run_id }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap();
+        let cancel = cancel.result.unwrap();
+        assert_eq!(cancel["cancelled"], json!(false));
+        assert_eq!(cancel["cancelledQueued"], json!(0));
 
         // 5) Cross-plugin access is FORBIDDEN on every handle-taking method,
         //    including continuation runs.
@@ -4593,6 +5494,8 @@ mod tests {
             ("pluginTask.messages", json!({ "plugin": "other", "runId": run_id })),
             ("pluginTask.cancel", json!({ "plugin": "other", "runId": run_id })),
             ("pluginTask.approve", json!({ "plugin": "other", "runId": run_id, "allowed": true })),
+            ("pluginTask.pendingApprovals", json!({ "plugin": "other", "runId": run_id })),
+            ("pluginTask.subscribe", json!({ "plugin": "other", "runId": run_id })),
             ("pluginTask.run", json!({ "plugin": "other", "runId": run_id, "task": "steal" })),
         ] {
             let err = registry
@@ -4614,6 +5517,32 @@ mod tests {
                     "t-unknown",
                     "pluginTask.wait",
                     json!({ "plugin": "demo", "runId": "no-such-run", "timeoutMs": 1 }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "NOT_FOUND");
+        let err = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "t-unknown-pend",
+                    "pluginTask.pendingApprovals",
+                    json!({ "plugin": "demo", "runId": "no-such-run" }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "NOT_FOUND");
+        let err = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "t-unknown-sub",
+                    "pluginTask.subscribe",
+                    json!({ "plugin": "demo", "runId": "no-such-run" }),
                 ),
                 Some(&demo),
                 None,
@@ -4671,6 +5600,265 @@ mod tests {
                     "t-badid",
                     "pluginTask.run",
                     json!({ "plugin": "bad name", "task": "x" }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "INVALID_PARAMS");
+    }
+
+    /// WI-258: widgetState contract — roundtrip, scope isolation, identity
+    /// pinning (cross-plugin FORBIDDEN), quota error codes, permission gate.
+    #[test]
+    fn widget_state_contract_isolation_and_quota() {
+        use starriver_protocol::permission::CallerScope;
+        use tempfile::TempDir;
+
+        let home = tempfile::tempdir().expect("temp home");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("STARRIVER_DISABLE_KEYCHAIN", "1");
+        std::mem::forget(home);
+
+        let dir = TempDir::new().expect("tempdir");
+        let db = dir.path().join("test.db");
+        let config = format!(
+            "version: 1\nmode: offline\ninference: {{ engines: [] }}\nagent: {{}}\nserver: {{ http: {{ enabled: false, bind: \"127.0.0.1:0\" }} }}\nsession: {{ db_path: \"{}\" }}\n",
+            db.display().to_string().replace('\\', "/")
+        );
+        let host = std::sync::Arc::new(
+            starriver_host::HostRuntime::new(Some(config)).expect("host boots"),
+        );
+        let registry = build();
+        let demo = CallerScope::plugin("demo", vec![PERM_WIDGET_STATE.into()]);
+
+        // 1) Permission gate: no widget:state → FORBIDDEN.
+        let err = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-denied",
+                    "widgetState.set",
+                    json!({ "plugin": "demo", "key": "k", "value": 1 }),
+                ),
+                Some(&CallerScope::plugin("demo", vec![])),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "FORBIDDEN");
+
+        // 2) set → get roundtrip (plugin-global scope).
+        let ok = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-set",
+                    "widgetState.set",
+                    json!({ "plugin": "demo", "key": "mode", "value": "rigorous" }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap();
+        let res = ok.result.unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert!(res["bytes"].as_u64().unwrap() > 0);
+        let got = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-get",
+                    "widgetState.get",
+                    json!({ "plugin": "demo", "key": "mode" }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(got["value"], json!("rigorous"));
+        assert!(got["updatedAt"].is_number());
+
+        // 3) absent key → value:null, updatedAt:null.
+        let absent = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-absent",
+                    "widgetState.get",
+                    json!({ "plugin": "demo", "key": "nope" }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(absent["value"], Value::Null);
+        assert_eq!(absent["updatedAt"], Value::Null);
+
+        // 4) scope isolation: tab/session-scoped keys are distinct rows.
+        registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-tab",
+                    "widgetState.set",
+                    json!({ "plugin": "demo", "surface": "workbench", "sessionId": "s1", "key": "run", "value": "r-1" }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap();
+        let list = registry
+            .dispatch(
+                &host,
+                &request_with_id("w-list", "widgetState.list", json!({ "plugin": "demo" })),
+                Some(&demo),
+                None,
+            )
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(list["keys"].as_array().unwrap().len(), 2);
+        let narrowed = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-list-narrow",
+                    "widgetState.list",
+                    json!({ "plugin": "demo", "surface": "workbench", "sessionId": "s1" }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap()
+            .result
+            .unwrap();
+        let keys = narrowed["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0]["key"], json!("run"));
+        assert_eq!(keys[0]["sessionId"], json!("s1"));
+        assert!(keys[0]["bytes"].is_number());
+
+        // 5) delete is idempotent; get afterwards → null.
+        registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-del",
+                    "widgetState.delete",
+                    json!({ "plugin": "demo", "key": "mode" }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap();
+        let gone = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-gone",
+                    "widgetState.get",
+                    json!({ "plugin": "demo", "key": "mode" }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(gone["value"], Value::Null);
+
+        // 6) Identity pinning: a plugin-scoped caller cannot claim another
+        //    plugin's identity (params.plugin mismatch → FORBIDDEN).
+        let other = CallerScope::plugin("other", vec![PERM_WIDGET_STATE.into()]);
+        let err = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-cross",
+                    "widgetState.get",
+                    json!({ "plugin": "demo", "key": "run" }),
+                ),
+                Some(&other),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "FORBIDDEN");
+        // The builtin shell path (bridge) supplies params.plugin and is trusted.
+        let builtin = CallerScope { scope: "builtin".into(), permissions: vec![] };
+        let via_builtin = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-builtin",
+                    "widgetState.get",
+                    json!({ "plugin": "demo", "surface": "workbench", "sessionId": "s1", "key": "run" }),
+                ),
+                Some(&builtin),
+                None,
+            )
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(via_builtin["value"], json!("r-1"));
+
+        // 7) Value cap → STATE_VALUE_TOO_LARGE (serialized string > 64KB).
+        let err = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-big",
+                    "widgetState.set",
+                    json!({ "plugin": "demo", "key": "big", "value": "a".repeat(65537) }),
+                ),
+                Some(&demo),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "STATE_VALUE_TOO_LARGE");
+
+        // 8) Plugin total quota → STATE_QUOTA (fill to 1MB, then overflow).
+        let chunk = "a".repeat(65534); // serialized = 65536 bytes
+        for i in 0..16 {
+            let key = format!("k{}", i);
+            registry
+                .dispatch(
+                    &host,
+                    &request_with_id(
+                        &format!("w-fill-{i}"),
+                        "widgetState.set",
+                        json!({ "plugin": "quota", "key": key, "value": chunk }),
+                    ),
+                    Some(&CallerScope::plugin("quota", vec![PERM_WIDGET_STATE.into()])),
+                    None,
+                )
+                .unwrap();
+        }
+        let err = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-over",
+                    "widgetState.set",
+                    json!({ "plugin": "quota", "key": "extra", "value": "" }),
+                ),
+                Some(&CallerScope::plugin("quota", vec![PERM_WIDGET_STATE.into()])),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "STATE_QUOTA");
+
+        // 9) Empty key → INVALID_PARAMS.
+        let err = registry
+            .dispatch(
+                &host,
+                &request_with_id(
+                    "w-empty",
+                    "widgetState.set",
+                    json!({ "plugin": "demo", "key": "", "value": 1 }),
                 ),
                 Some(&demo),
                 None,

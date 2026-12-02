@@ -61,6 +61,12 @@ pub struct HostRuntime {
     /// sessions; a repeated execute returns SESSION_BUSY, serializing
     /// concurrent commands from multiple clients.
     pub(crate) running_sessions: Arc<StdMutex<std::collections::HashSet<String>>>,
+    /// WI-256: per-run live event taps backing `pluginTask.subscribe`. Each
+    /// `plugin_task_run` retains a `resubscribe()` of the turn's broadcast so
+    /// a rebuilt plugin frame can re-attach mid-turn; entries are overwritten
+    /// per run and pruned lazily (subscribe/list) once the channel closes.
+    pub(crate) task_event_taps:
+        Arc<StdMutex<std::collections::HashMap<String, tokio::sync::broadcast::Receiver<serde_json::Value>>>>,
     /// BUG-156: turn-end signals backing `session.waitTurn`.
     pub(crate) turn_signals: Arc<TurnSignals>,
     /// WI-249/BUG-205: boot approval-reconciliation completion gate. The
@@ -525,6 +531,7 @@ impl HostRuntime {
             trace_epochs,
             runtime_handle,
             running_sessions: Arc::new(StdMutex::new(std::collections::HashSet::new())),
+            task_event_taps: Arc::new(StdMutex::new(std::collections::HashMap::new())),
             turn_signals: Arc::new(TurnSignals::default()),
             approval_reconciled,
             subagent_tool_handle: Arc::new(StdMutex::new(None)),

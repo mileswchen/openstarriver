@@ -56,6 +56,7 @@ lsp-types = "0.97"
 similar = "2"
 base64 = { workspace = true }
 sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
 portable-pty = { workspace = true }
 htmd = "0.5"
 encoding_rs = "0.8"

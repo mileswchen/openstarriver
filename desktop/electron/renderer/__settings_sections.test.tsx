@@ -193,7 +193,8 @@ describe('SettingsPluginsSection — 插件清单', () => {
 
     render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
     const card = await screen.findByTestId('plugin-card-demo');
-    fireEvent.click(card.querySelector('button')!);
+    const btn = Array.from(card.querySelectorAll('button')).find((b) => /Uninstall|卸载/.test(b.textContent || ''))!;
+    fireEvent.click(btn);
 
     expect(uninstallPlugin).toHaveBeenCalledWith('demo');
     await screen.findByText(/No plugins installed|尚未安装插件/);
@@ -206,8 +207,157 @@ describe('SettingsPluginsSection — 插件清单', () => {
 
     render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
     const card = await screen.findByTestId('plugin-card-demo');
-    fireEvent.click(card.querySelector('button')!);
+    const btn = Array.from(card.querySelectorAll('button')).find((b) => /Uninstall|卸载/.test(b.textContent || ''))!;
+    fireEvent.click(btn);
 
     expect(uninstallPlugin).not.toHaveBeenCalled();
+  });
+
+  // WI-261: two-phase update (dry-run preview → confirm → apply).
+  it('更新:先 dryRun 预览,确认后应用并刷新卡片', async () => {
+    (window as any).confirm = vi.fn(() => true);
+    const updated = { ...plugin, resolvedSha: 'bbbbbbb2222222' };
+    const updatePlugin = vi.fn(async (_name: string, dryRun?: boolean) => dryRun
+      ? { plugin, oldSha: 'aaaaaaa1111111', newSha: 'bbbbbbb2222222', changes: [{ path: 'skills/demo-greet/SKILL.md', kind: 'modified' }] }
+      : { plugin: updated, oldSha: 'aaaaaaa1111111', newSha: 'bbbbbbb2222222', changes: [] });
+    (window as any).starriver = { listPlugins: vi.fn(async () => [plugin]), uninstallPlugin: vi.fn(), updatePlugin };
+
+    render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
+    const card = await screen.findByTestId('plugin-card-demo');
+    const btn = Array.from(card.querySelectorAll('button')).find((b) => /^Update$|^更新$/.test((b.textContent || '').trim()))!;
+    fireEvent.click(btn);
+
+    await vi.waitFor(() => expect(updatePlugin).toHaveBeenCalledWith('demo', false));
+    expect(updatePlugin).toHaveBeenCalledWith('demo', true);
+    // The confirm dialog carried the SHA pair + file summary.
+    const msg = String(((window as any).confirm as any).mock.calls[0][0]);
+    expect(msg).toContain('aaaaaaa');
+    expect(msg).toContain('bbbbbbb');
+    expect(msg).toContain('skills/demo-greet/SKILL.md');
+    await screen.findByText(/bbbbbbb/);
+  });
+
+  it('更新:取消确认则不应用', async () => {
+    (window as any).confirm = vi.fn(() => false);
+    const updatePlugin = vi.fn(async () => ({ plugin, oldSha: 'a', newSha: 'b', changes: [{ path: 'x', kind: 'modified' }] }));
+    (window as any).starriver = { listPlugins: vi.fn(async () => [plugin]), uninstallPlugin: vi.fn(), updatePlugin };
+
+    render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
+    const card = await screen.findByTestId('plugin-card-demo');
+    const btn = Array.from(card.querySelectorAll('button')).find((b) => /^Update$|^更新$/.test((b.textContent || '').trim()))!;
+    fireEvent.click(btn);
+
+    await vi.waitFor(() => expect(updatePlugin).toHaveBeenCalledWith('demo', true));
+    expect(updatePlugin).not.toHaveBeenCalledWith('demo', false);
+  });
+});
+
+describe('PluginMarketplaceSection — 插件市场（WI-264）', () => {
+  const market = {
+    name: 'starplugins', sourceUrl: 'https://github.com/you/starplugins.git', resolvedSha: 'feedface123456',
+    addedAt: '1', description: 'first-party', pluginCount: 2,
+    plugins: [
+      { name: 'starpaper', description: 'Papers', source: './starpaper', version: '0.1.0', sourceKind: 'subdir', installed: false },
+      { name: 'remote', description: 'Remote', source: 'https://github.com/org/remote.git', sourceKind: 'git', installed: true, installedSha: 'abcdef123456' },
+    ],
+  };
+
+  it('渲染市场卡：来源子目录/域名、已装标记带 sha 短码、插件计数', async () => {
+    (window as any).starriver = { listPlugins: vi.fn(async () => []), marketplaceList: vi.fn(async () => [market]) };
+    render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
+    const card = await screen.findByTestId('marketplace-card-starplugins');
+    expect(card.textContent).toContain('starplugins');
+    expect(card.textContent).toContain('@ feedfac');
+    expect(screen.getByTestId('marketplace-plugin-starplugins-starpaper').textContent).toContain('./starpaper');
+    expect(screen.getByTestId('marketplace-plugin-starplugins-remote').textContent).toContain('github.com/org/remote');
+    expect(screen.getByTestId('marketplace-installed-remote').textContent).toContain('abcdef1');
+    expect(screen.getByTestId('marketplace-install-starpaper')).toBeTruthy();
+    expect(screen.queryByTestId('marketplace-install-remote')).toBeNull();
+    expect(card.textContent).toMatch(/2 plugin\(s\)|2 个插件/);
+    // Zero installed plugins still shows the marketplace block above the empty list.
+    await screen.findByText(/No plugins installed|尚未安装插件/);
+    expect(screen.getByTestId('plugin-marketplaces')).toBeTruthy();
+  });
+
+  it('安装：确认文案展示真实来源与锁定 sha；确认后调用 marketplaceInstall 并重载已装清单', async () => {
+    const listPlugins = vi.fn().mockResolvedValue([]);
+    const marketplaceInstall = vi.fn(async () => ({ name: 'starpaper' }));
+    const marketplaceList = vi.fn(async () => [market]);
+    (window as any).starriver = { listPlugins, marketplaceInstall, marketplaceList };
+    render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
+    fireEvent.click(await screen.findByTestId('marketplace-install-starpaper'));
+    const msg = String((window as any).confirm.mock.calls[0][0]);
+    expect(msg).toContain('starpaper');
+    expect(msg).toContain('https://github.com/you/starplugins.git (./starpaper)');
+    expect(msg).toContain('feedfac');
+    expect(marketplaceInstall).toHaveBeenCalledWith('starplugins', 'starpaper');
+    // onInstalled remounts the installed list → listPlugins fetched again.
+    await vi.waitFor(() => expect(listPlugins.mock.calls.length).toBe(2));
+  });
+
+  it('取消确认则不安装；拒绝时展示错误', async () => {
+    (window as any).confirm = vi.fn(() => false);
+    const marketplaceInstall = vi.fn(async () => ({ name: 'starpaper' }));
+    (window as any).starriver = { listPlugins: vi.fn(async () => []), marketplaceInstall, marketplaceList: vi.fn(async () => [market]) };
+    render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
+    fireEvent.click(await screen.findByTestId('marketplace-install-starpaper'));
+    await vi.waitFor(() => expect((window as any).confirm).toHaveBeenCalled());
+    expect(marketplaceInstall).not.toHaveBeenCalled();
+
+    (window as any).confirm = vi.fn(() => true);
+    marketplaceInstall.mockRejectedValueOnce(new Error('MARKETPLACE_NOT_FOUND: no cached index'));
+    fireEvent.click(screen.getByTestId('marketplace-install-starpaper'));
+    expect((await screen.findByTestId('marketplace-error')).textContent).toContain('no cached index');
+  });
+
+  it('添加市场：输入 URL 后调用 marketplaceAdd 并刷新；失败展示错误', async () => {
+    const marketplaceAdd = vi.fn(async () => market);
+    const marketplaceList = vi.fn(async () => [market]);
+    (window as any).starriver = { listPlugins: vi.fn(async () => []), marketplaceAdd, marketplaceList };
+    render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
+    const input = screen.getByTestId('marketplace-url') as HTMLInputElement;
+    const add = screen.getByTestId('marketplace-add') as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: '  https://github.com/you/starplugins.git  ' } });
+    expect(add.disabled).toBe(false);
+    fireEvent.click(add);
+    await vi.waitFor(() => expect(marketplaceAdd).toHaveBeenCalledWith('https://github.com/you/starplugins.git'));
+    await vi.waitFor(() => expect(input.value).toBe(''));
+    expect(await screen.findByTestId('marketplace-card-starplugins')).toBeTruthy();
+
+    marketplaceAdd.mockRejectedValueOnce(new Error('MARKETPLACE_INVALID: no marketplace.json at the repository root'));
+    fireEvent.change(input, { target: { value: 'https://x/y.git' } });
+    fireEvent.click(add);
+    expect((await screen.findByTestId('marketplace-error')).textContent).toContain('no marketplace.json');
+  });
+
+  it('移除市场：确认后调用 marketplaceRemove 并以返回值替换列表', async () => {
+    const marketplaceRemove = vi.fn(async () => []);
+    (window as any).starriver = { listPlugins: vi.fn(async () => []), marketplaceRemove, marketplaceList: vi.fn(async () => [market]) };
+    render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
+    fireEvent.click(await screen.findByTestId('marketplace-remove-starplugins'));
+    expect(marketplaceRemove).toHaveBeenCalledWith('starplugins');
+    await vi.waitFor(() => expect(screen.queryByTestId('marketplace-card-starplugins')).toBeNull());
+  });
+
+  it('刷新按钮按原 URL 重新添加（同名 = 刷新）；缓存丢失显示提示', async () => {
+    const marketplaceAdd = vi.fn(async () => market);
+    (window as any).starriver = {
+      listPlugins: vi.fn(async () => []),
+      marketplaceAdd,
+      marketplaceList: vi.fn(async () => [{ ...market, missing: true, plugins: [], pluginCount: 0 }]),
+    };
+    render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
+    expect((await screen.findByTestId('marketplace-missing-starplugins')).textContent).toMatch(/cache|缓存/);
+    fireEvent.click(screen.getByTestId('marketplace-refresh-starplugins'));
+    expect(marketplaceAdd).toHaveBeenCalledWith(market.sourceUrl);
+  });
+
+  it('旧 preload（无市场方法）不崩溃：区块渲染为空', async () => {
+    (window as any).starriver = { listPlugins: vi.fn(async () => []) };
+    render(<I18nProvider><SettingsPluginsSection /></I18nProvider>);
+    await screen.findByText(/No plugins installed|尚未安装插件/);
+    expect(screen.getByTestId('plugin-marketplaces')).toBeTruthy();
+    expect(screen.queryByTestId('marketplace-error')).toBeNull();
   });
 });
