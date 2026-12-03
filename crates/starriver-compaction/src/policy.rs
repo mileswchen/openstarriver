@@ -4,6 +4,14 @@
 pub const DEFAULT_THRESHOLD_RATIO: f64 = 0.8;
 /// Fraction of recent messages preserved verbatim (retainRatio).
 pub const DEFAULT_RETAIN_RATIO: f64 = 0.16;
+/// WI-204: critical-over-window line for the hard-trim degradation fallback.
+/// When summarization fails and the surface estimate still exceeds this
+/// fraction of the routed context window, the engine projects the
+/// summarizable range away (a lossy tombstone checkpoint) so the turn can
+/// continue instead of sending a request the provider will reject. Distinct
+/// from `threshold_ratio` (the ordinary *early* condense trigger): this is the
+/// last-resort *stay-under-the-window* line, consulted only on failure.
+pub const HARD_TRIM_RATIO: f64 = 0.95;
 /// 2026-10-26 (WI-201 follow-up): absolute pressure-trigger ceiling. The
 /// builtin window table states true capacity (glm-5.3 = 1M), so without this
 /// cap a 0.8 ratio would let context bloat to 800k tokens before condensing —

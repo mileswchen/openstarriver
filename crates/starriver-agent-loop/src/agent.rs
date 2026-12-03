@@ -2027,6 +2027,9 @@ impl ReactLoopAgent {
                 starriver_compaction::CompactionOutcome::Failed(
                     starriver_compaction::CompactionFailure::SurfaceUnreadable,
                 ) => "failed: surface unreadable".to_string(),
+                starriver_compaction::CompactionOutcome::HardTrimmed { before, after } => format!(
+                    "hard-trimmed {before}→{after} tokens (summarization unavailable; lossy)"
+                ),
             };
             tracing::warn!(turn, step, provider, "escalation ① compact: {detail}");
             escalation.actions.push(format!("compact ({detail})"));
@@ -8160,7 +8163,12 @@ mod tests {
             .filter(|event| event.surface_op.is_some())
             .count();
 
-        agent.compact_if_needed(None, 1000, 0.8).await;
+        // WI-204: a failed condense leaves the surface unchanged only BELOW
+        // the critical-over-window line (0.95×window). A wide window with a
+        // tiny threshold keeps pressure triggering while the ~2k-token surface
+        // stays far below 0.95×window; the over-window hard-trim degradation
+        // is covered by the starriver-compaction engine tests.
+        agent.compact_if_needed(None, 100_000, 0.001).await;
 
         let derived = agent.session.derive_messages().unwrap();
         assert_eq!(derived.len(), 8, "no checkpoint on summarize failure");

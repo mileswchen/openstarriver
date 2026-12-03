@@ -10,7 +10,7 @@ use starriver_kernel::json::JsonValue;
 use starriver_kernel::llm::{ContentBlock, GenerateOptions};
 use starriver_kernel::session::{AppendOptions, Session, SurfaceOp};
 
-use crate::policy::{CompactionPolicy, CompactionRoute, CompactionTrigger};
+use crate::policy::{CompactionPolicy, CompactionRoute, CompactionTrigger, HARD_TRIM_RATIO};
 use crate::pruner::compute_prune_replacements;
 use crate::{
     append_image_manifest, checkpoint_message, compacted_image_manifest, estimate_message_tokens,
@@ -54,6 +54,11 @@ pub enum CompactionOutcome {
     Skipped(CompactionSkip),
     /// A condensation attempt was made and failed.
     Failed(CompactionFailure),
+    /// WI-204: summarization failed while the surface was critically over the
+    /// window, so the engine hard-trimmed the summarizable range to a lossy
+    /// tombstone (originals stay in the log) to keep the turn alive. Carries
+    /// the (before, after) token estimates; `after < before` always holds.
+    HardTrimmed { before: u64, after: u64 },
 }
 
 /// Why no condensation attempt was made.
@@ -89,6 +94,7 @@ impl CompactionOutcome {
     pub fn tokens(&self) -> Option<(u64, u64)> {
         match self {
             CompactionOutcome::Condensed { before, after, .. } => Some((*before, *after)),
+            CompactionOutcome::HardTrimmed { before, after } => Some((*before, *after)),
             _ => None,
         }
     }
@@ -363,6 +369,30 @@ pub async fn compact(
             }
         }
         if let Some(failure) = failure {
+            // WI-204: summarization failed. If the surface is still critically
+            // over the model window, returning Failed unchanged would let the
+            // loop send a >window request (the failure→overflow→escalated-retry
+            // →failure cycle). Hard-trim the summarizable range to a lossy
+            // tombstone so the turn can continue; originals stay in the log.
+            let hard_trim_line = (HARD_TRIM_RATIO * route.context_window as f64) as u64;
+            if let Ok(kept) = session.derive_messages() {
+                let now: u64 = kept.iter().map(estimate_message_tokens).sum();
+                if now > hard_trim_line {
+                    if let Some((before, after)) =
+                        hard_trim(session, shadowed_start, shadowed_end, end_idx, now)
+                    {
+                        append_end(
+                            session,
+                            true,
+                            None,
+                            Some(shadowed_start),
+                            Some(shadowed_end),
+                            None,
+                        );
+                        return CompactionOutcome::HardTrimmed { before, after };
+                    }
+                }
+            }
             let detail = match &failure {
                 CompactionFailure::EmptySummary => "empty summary".to_string(),
                 CompactionFailure::SummarizeCall(error) => error.clone(),
@@ -445,6 +475,56 @@ pub async fn compact(
     // first iteration. Kept as a safe fallback for future early-continue
     // paths.
     CompactionOutcome::Failed(CompactionFailure::NoSafeRange)
+}
+
+/// WI-204: last-resort degradation when summarization fails on a critically
+/// over-window surface. Replace the summarizable range `[start, end]` with a
+/// short, honest tombstone (the verbatim tail and tool pairs selected by
+/// `tool_pair_safe_boundary` are untouched; the originals remain in the log).
+/// Returns `Some((before, after))` only when the surface actually shrank —
+/// if the retained tail alone is over the window the trim cannot help and the
+/// caller falls back to `Failed`.
+fn hard_trim(
+    session: &Session,
+    start: u64,
+    end: u64,
+    dropped: usize,
+    before: u64,
+) -> Option<(u64, u64)> {
+    let note = format!(
+        "[hard-trim fallback] Summarization was unavailable and the context exceeded the model window. \
+         The earlier {dropped} message(s) were dropped (not summarized) to keep the turn alive; their \
+         originals remain in the session log. Continue from the recent messages that follow."
+    );
+    let tombstone = checkpoint_message(&note);
+    let data = tombstone.to_json().ok()?;
+    session
+        .append_with(
+            "user/message",
+            data,
+            AppendOptions {
+                surface_op: Some(SurfaceOp::Replace { start, end }),
+                source_event_seqs: Vec::new(),
+            },
+        )
+        .ok()?;
+    let _ = session.append(
+        "compaction/hard-trim",
+        JsonValue::Object(vec![
+            ("shadowedStart".into(), JsonValue::UInt(start)),
+            ("shadowedEnd".into(), JsonValue::UInt(end)),
+            ("dropped".into(), JsonValue::UInt(dropped as u64)),
+            (
+                "reason".into(),
+                JsonValue::String(
+                    "summarization unavailable; surface critically over window".into(),
+                ),
+            ),
+        ]),
+    );
+    let kept = session.derive_messages().ok()?;
+    let after: u64 = kept.iter().map(estimate_message_tokens).sum();
+    (after < before).then_some((before, after))
 }
 
 fn append_end(
@@ -820,6 +900,126 @@ mod tests {
             CompactionOutcome::Failed(CompactionFailure::SummarizeCall(
                 "model call failed: TRANSPORT: timed out".into()
             ))
+        );
+    }
+
+    /// WI-204: a failing summarize on a critically over-window surface must
+    /// hard-trim (lossy tombstone) rather than leave the surface unchanged —
+    /// the turn stays alive and the next request is under the window.
+    #[test]
+    fn hard_trim_fallback_when_summarize_fails_over_window() {
+        struct Failing;
+        impl CompactionLlm for Failing {
+            fn summarize(
+                &self,
+                _options: GenerateOptions,
+            ) -> futures::future::BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("model call failed: TRANSPORT: timed out".into()) })
+            }
+        }
+        // ~10k tokens against an 8k window (hard-trim line 0.95×8000=7600).
+        let session = seeded_session_with_text(10, 2_000);
+        let before_messages = session.derive_messages().unwrap().len();
+        let policy = CompactionPolicy {
+            threshold_ratio: 0.8,
+            retain_ratio: 0.16,
+            prune: None,
+            compaction_retries: 0,
+            context_cap: u64::MAX,
+        };
+        let outcome = futures::executor::block_on(compact(
+            &session,
+            &Failing,
+            route(),
+            policy,
+            CompactionTrigger::EscalatedRetry,
+        ));
+        let CompactionOutcome::HardTrimmed { before, after } = outcome else {
+            panic!("over-window summarize failure must hard-trim, got {outcome:?}");
+        };
+        assert!(after < before, "hard-trim must shrink the surface");
+        assert!(
+            after < route().context_window,
+            "the trimmed surface must fit the window (after={after})"
+        );
+        // The surface shrank but the originals stay in the append-only log.
+        let after_messages = session.derive_messages().unwrap().len();
+        assert!(after_messages < before_messages);
+        let log: Vec<String> = session.events().iter().map(|e| e.event_type.clone()).collect();
+        assert!(log.contains(&"compaction/hard-trim".to_string()), "{log:?}");
+        assert!(
+            log.iter().filter(|t| *t == "user/message").count() >= 10,
+            "original user messages must remain in the log"
+        );
+    }
+
+    /// WI-204 control: below the critical line a failing summarize still
+    /// reports Failed (no lossy trim is warranted).
+    #[test]
+    fn hard_trim_not_triggered_below_critical_line() {
+        struct Failing;
+        impl CompactionLlm for Failing {
+            fn summarize(
+                &self,
+                _options: GenerateOptions,
+            ) -> futures::future::BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Err("boom".into()) })
+            }
+        }
+        let session = seeded_session(3);
+        let policy = CompactionPolicy {
+            threshold_ratio: 0.8,
+            retain_ratio: 0.16,
+            prune: None,
+            compaction_retries: 0,
+            context_cap: u64::MAX,
+        };
+        let outcome = futures::executor::block_on(compact(
+            &session,
+            &Failing,
+            route(),
+            policy,
+            CompactionTrigger::EscalatedRetry,
+        ));
+        assert!(
+            matches!(outcome, CompactionOutcome::Failed(_)),
+            "below the critical line must stay Failed, got {outcome:?}"
+        );
+        let log: Vec<String> = session.events().iter().map(|e| e.event_type.clone()).collect();
+        assert!(!log.contains(&"compaction/hard-trim".to_string()));
+    }
+
+    /// WI-204: the empty-summary failure path (not just a call error) also
+    /// hard-trims when critically over window.
+    #[test]
+    fn hard_trim_fallback_on_empty_summary_over_window() {
+        struct Empty;
+        impl CompactionLlm for Empty {
+            fn summarize(
+                &self,
+                _options: GenerateOptions,
+            ) -> futures::future::BoxFuture<'static, Result<String, String>> {
+                Box::pin(async { Ok("   ".into()) })
+            }
+        }
+        let session = seeded_session_with_text(10, 2_000);
+        let policy = CompactionPolicy {
+            threshold_ratio: 0.8,
+            retain_ratio: 0.16,
+            prune: None,
+            compaction_retries: 0,
+            context_cap: u64::MAX,
+        };
+        let outcome = futures::executor::block_on(compact(
+            &session,
+            &Empty,
+            route(),
+            policy,
+            CompactionTrigger::EscalatedRetry,
+        ));
+        assert!(
+            matches!(outcome, CompactionOutcome::HardTrimmed { .. }),
+            "empty summary over window must hard-trim, got {outcome:?}"
         );
     }
 
