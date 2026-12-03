@@ -1651,6 +1651,12 @@ impl ReactLoopAgent {
                 agent_id: &self.id.0,
                 turn,
                 step,
+                // WI-205: in-step pressure observation threshold — configurable
+                // via options, loop default (10_000 est) otherwise.
+                pressure_signal_est: self
+                    .options
+                    .in_step_pressure_signal_est
+                    .unwrap_or(starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST),
             },
             segment,
             abort,

@@ -19,6 +19,16 @@ pub const HARD_TRIM_RATIO: f64 = 0.95;
 /// settings.rs table doc for the 2026-10-14 incident). min(ratio × window,
 /// cap); bypassed with the ratio for overflow/manual/escalated triggers.
 pub const DEFAULT_COMPACTION_CONTEXT_CAP: u64 = 200_000;
+/// WI-205: default in-step pressure observation threshold (estimated tokens).
+/// A single tool result landing in-step that estimates at or above this value
+/// earns a non-surface `compaction/pressure-signal` ledger event + warn log —
+/// an early-warning marker at bloat time. This is an observation knob, not a
+/// compaction trigger: the authoritative pressure verdict stays at the step
+/// boundary (`compact_if_needed`). Configurable via
+/// `AgentOptions.in_step_pressure_signal_est`; lives here alongside the other
+/// pressure-tuning defaults so the configurable knob mirrors
+/// `compaction_threshold_ratio -> DEFAULT_THRESHOLD_RATIO`.
+pub const DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST: u64 = 10_000;
 
 /// Why the engine is being asked to condense. Confirmed overflow condenses
 /// unconditionally (the threshold comparison is bypassed), while ordinary

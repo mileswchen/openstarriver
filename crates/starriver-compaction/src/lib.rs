@@ -20,8 +20,9 @@ pub mod summarize;
 pub use boundary::{retain_split, tool_pair_safe_boundary};
 pub use estimate::{estimate_message_tokens, estimate_tokens, should_compact};
 pub use policy::{
-    CompactionPolicy, CompactionRoute, CompactionTrigger, PrunePolicy, DEFAULT_RETAIN_RATIO,
-    DEFAULT_THRESHOLD_RATIO, HARD_TRIM_RATIO,
+    CompactionPolicy, CompactionRoute, CompactionTrigger, PrunePolicy,
+    DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST, DEFAULT_RETAIN_RATIO, DEFAULT_THRESHOLD_RATIO,
+    HARD_TRIM_RATIO,
 };
 pub use pruner::{compute_prune_replacements, PrunedReplacement};
 pub use summarize::{

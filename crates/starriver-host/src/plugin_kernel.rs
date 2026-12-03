@@ -245,6 +245,11 @@ pub fn coding_preset(settings: &crate::settings::Settings) -> AgentOptions {
         // themselves; the review whitelist and MCP projection still
         // flow through visible_tools below.
         visible_tools: None,
+        // WI-205: in-step pressure observation threshold. None = loop default
+        // (10_000 est); configurable per-run via caller AgentOptions
+        // (`in_step_pressure_signal_est`). A settings-UI seam is deferred —
+        // this increment is observation-only.
+        in_step_pressure_signal_est: None,
     }
 }
 

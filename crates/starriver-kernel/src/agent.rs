@@ -87,6 +87,14 @@ pub struct AgentOptions {
     /// WI-9: compaction tuning knobs (pruner budgets + retry counts);
  /// `None` fields keep the engine defaults (compaction-basic).
     pub compaction_tuning: Option<CompactionTuning>,
+    /// WI-205: in-step pressure observation threshold (estimated tokens).
+    /// When a single tool result landing in-step estimates at or above this
+    /// value, the loop emits a non-surface `compaction/pressure-signal` ledger
+    /// event + a warn log — an early-warning marker at bloat time, NOT a
+    /// compaction trigger (the authoritative pressure check stays at the step
+    /// boundary). `None` = the loop default
+    /// (`starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST`, 10_000).
+    pub in_step_pressure_signal_est: Option<u64>,
 }
 
 /// Advisory repeat-tool-reminder configuration (reference repeat-tool-reminder
