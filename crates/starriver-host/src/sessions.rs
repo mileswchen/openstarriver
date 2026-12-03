@@ -2729,6 +2729,17 @@ impl HostRuntime {
         })
         .join()
         .map_err(|_| anyhow::anyhow!("delete thread panicked"))?;
+        // WI-214: the trace-epoch map kept one entry per session id forever —
+        // a slow unbounded leak in a long-running daemon (the map is shared
+        // with plugin_kernel's `TraceSnapContext.epochs` via `Arc::clone`, so
+        // this single removal reclaims both views). Reclaim the entry only
+        // after the durable log + metadata are confirmed gone.
+        if outcome.is_ok() {
+            self.trace_epochs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session_id);
+        }
         outcome
     }
 
@@ -4599,6 +4610,32 @@ mod delete_tests {
             let host = HostRuntime::new(None).expect("host boots");
             host.delete_session("no-such-session".into())
                 .expect("unknown id deletes cleanly");
+        });
+    }
+
+    /// WI-214: the trace-epoch map (shared with plugin_kernel's
+    /// `TraceSnapContext.epochs` via `Arc::clone`) must not retain an entry for
+    /// a deleted session — otherwise a long-running daemon accumulates one
+    /// entry per session id forever (a slow unbounded leak).
+    #[test]
+    fn delete_session_reclaims_trace_epoch_entry() {
+        with_temp_home(|_home| {
+            let host = HostRuntime::new(None).expect("host boots");
+            host.bump_trace_epoch("wi214-gone");
+            host.bump_trace_epoch("wi214-live");
+            assert_eq!(host.trace_epoch("wi214-gone"), 1);
+            host.delete_session("wi214-gone".into())
+                .expect("delete succeeds (idempotent even if never materialized)");
+            assert_eq!(
+                host.trace_epoch("wi214-gone"),
+                0,
+                "deleted session's epoch entry must be reclaimed"
+            );
+            assert_eq!(
+                host.trace_epoch("wi214-live"),
+                1,
+                "an unrelated session's epoch entry must survive"
+            );
         });
     }
 }
