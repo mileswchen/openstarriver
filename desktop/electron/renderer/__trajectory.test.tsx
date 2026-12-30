@@ -451,4 +451,5 @@ describe('CodingView — 会话/轨迹 视图切换', () => {
     expect(screen.getAllByText('new task after compaction').length).toBe(1);
     expect(screen.queryByRole('button', { name: /Live context|Full archive/ })).toBeNull();
   });
+
 });

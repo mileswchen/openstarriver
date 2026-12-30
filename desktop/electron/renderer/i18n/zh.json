@@ -127,6 +127,9 @@
     "trajSystem": "系统提示",
     "trajContext": "上下文",
     "trajCompaction": "上下文压缩",
+    "trajSourceCurrent": "当前上下文",
+    "trajSourceArchive": "完整归档",
+    "trajArchive": "历史来源",
     "trajTool": "工具",
     "trajTurn": "第 {n} 轮",
     "trajMode": "轨迹显示方式",
@@ -763,16 +766,14 @@
     "unpin": "取消置顶",
     "pinFailed": "置顶失败",
     "pinnedState": "已置顶",
-    "deleteBody": "删除“{name}”？其 {count} 个会话将从侧边栏隐藏（保留在磁盘上），目录本身不受影响。",
+    "deleteBody": "删除“{name}”？其 {count} 个会话将从侧边栏隐藏（保留在磁盘上），目录本身不受影响。重新添加同一目录即可恢复显示。",
     "ungroupedRestore": "恢复到当前工作区",
     "ungrouped": "未分组",
     "ungroupedSessions": "无工作区",
     "tasks": "任务",
     "tasksChat": "对话",
     "tasksScheduled": "定时运行",
-    "browse": "浏览...",
-    "ungroupedRestoreNoTarget": "仅取消归档 — 创建工作区后可移入",
-    "ungroupedHint": "重新注册原目录可自动收回这些会话"
+    "browse": "浏览..."
   },
   "approval": {
     "deny": "拒绝",

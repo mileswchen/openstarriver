@@ -3463,7 +3463,7 @@ function reactNodeText(node: unknown): string {
   return el?.props ? reactNodeText(el.props.children) : '';
 }
 
-function MarkdownContent({ source }: { source: string }) {
+export function MarkdownContent({ source }: { source: string }) {
   return (
     <div className="md-content">
       <ReactMarkdown
@@ -3488,9 +3488,19 @@ function MarkdownContent({ source }: { source: string }) {
               </div>
             );
           },
-          // External links open in a new tab.
-          a({ node: _node, ...rest }) {
-            return <a {...rest} target="_blank" rel="noopener noreferrer" />;
+          // WI-212: http(s) links open in the system default browser via the
+          // shell:openExternal IPC — a click must never navigate or spawn a
+          // window inside the app. Non-http(s) hrefs (relative paths) keep
+          // the browser-default behavior; main's will-navigate guard still
+          // blocks them from hijacking the window.
+          a({ node: _node, href, ...rest }) {
+            const onClick = typeof href === 'string' && /^https?:\/\//i.test(href)
+              ? (e: React.MouseEvent) => {
+                  e.preventDefault();
+                  void window.starriver.openExternal?.(href);
+                }
+              : undefined;
+            return <a {...rest} href={href} target="_blank" rel="noopener noreferrer" onClick={onClick} />;
           },
           // Attachment refs (WI-102 generated images echoed by the assistant;
           // same refs user uploads carry) resolve through the lazy
@@ -4157,6 +4167,8 @@ interface StarriverBridge {
 
   // Open the workspace directory externally (main-process spawn)
   openTerminal?(cwd: string, command?: string): Promise<{ ok: boolean }>;
+  /** WI-212: open an http(s) link in the system default browser. */
+  openExternal?(url: string): Promise<{ ok: boolean }>;
   openIDE?(cwd: string, command?: string): Promise<{ ok: boolean }>;
   /** Turn file list Open: open ONE file with the configured editor command
       (main-process spawn; `command` = apps.ide_command template). */
@@ -11788,6 +11800,11 @@ interface WorkspaceCtx {
   setNewWorkspacePath: (v: string) => void;
   confirmDeleteWorkspace: WorkspaceInfo | null;
   setConfirmDeleteWorkspace: (w: WorkspaceInfo | null) => void;
+  /** Tasks-row delete (chats / scheduled runs): pending session id for the
+   *  confirm modal; null when no deletion is pending. */
+  confirmDeleteSession: string | null;
+  setConfirmDeleteSession: (id: string | null) => void;
+  handleConfirmSessionDelete: () => Promise<void>;
   loadSessions: () => Promise<void>;
   /** WI-179: session ids with a live turn (scheduled active runs ∪ interactive
    *  running slots), poll-refreshed every 3s while the page is visible. The
@@ -11877,6 +11894,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const [renamingWorkspace, setRenamingWorkspace] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [confirmDeleteWorkspace, setConfirmDeleteWorkspace] = useState<WorkspaceInfo | null>(null);
+  // Tasks-row delete: which session the confirm modal is open for.
+  const [confirmDeleteSession, setConfirmDeleteSession] = useState<string | null>(null);
   const [renamingSession, setRenamingSession] = useState<string | null>(null);
   const [renameSessionValue, setRenameSessionValue] = useState('');
   const [showNewWorkspace, setShowNewWorkspace] = useState(false);
@@ -12172,6 +12191,23 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   const toggleArchivedGroup = useCallback((key: string) =>
     setArchivedOpenKeys(prev => ({ ...prev, [key]: !prev[key] })), []);
 
+  // Tasks-row delete (chats / scheduled runs): session.delete removes the log
+  // and the host metadata for good. Deleting the OPEN session closes the
+  // stream via CodingView's sync effect, exactly like archiveSession does.
+  const handleConfirmSessionDelete = useCallback(async () => {
+    const sessionId = confirmDeleteSession;
+    setConfirmDeleteSession(null);
+    if (!sessionId) return;
+    try {
+      await window.starriver.deleteSession(sessionId);
+      if (activeSessionId === sessionId) setActiveSessionId('');
+      await loadSessions();
+    } catch (err) {
+      console.error('[Workspace] delete session failed:', err);
+      showError(t('thread.deleteFailed'));
+    }
+  }, [confirmDeleteSession, activeSessionId, setActiveSessionId, loadSessions, showError, t]);
+
   useEffect(() => {
     loadWorkspaces(); loadSessions();
   }, [loadWorkspaces, loadSessions]);
@@ -12213,6 +12249,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     renamingSession, setRenamingSession, renameSessionValue, setRenameSessionValue,
     showNewWorkspace, setShowNewWorkspace, newWorkspacePath, setNewWorkspacePath,
     confirmDeleteWorkspace, setConfirmDeleteWorkspace,
+    confirmDeleteSession, setConfirmDeleteSession, handleConfirmSessionDelete,
     loadSessions, toggleWorkspace, activateWorkspace, requestNewConversation, archiveSession,
     handleDeleteSession,
     runningSessionIds, refreshRunningSessions,

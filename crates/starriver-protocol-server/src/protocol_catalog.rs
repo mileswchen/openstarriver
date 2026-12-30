@@ -2061,9 +2061,7 @@ fn session_archive() -> MethodSpec<HostRuntime> {
         false,
         |call: HostCall<'_>| {
             let session_id = required_string(&call.params, "sessionId")?;
-            Ok(session_archive_json(
-                &call.host.get_session_archive(session_id),
-            ))
+            Ok(session_archive_json(&call.host.get_session_archive(session_id)))
         },
     )
 }

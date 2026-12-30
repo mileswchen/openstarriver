@@ -127,6 +127,9 @@
     "trajSystem": "System",
     "trajContext": "Context",
     "trajCompaction": "Compaction",
+    "trajSourceCurrent": "Live context",
+    "trajSourceArchive": "Full archive",
+    "trajArchive": "History source",
     "trajTool": "Tool",
     "trajTurn": "Turn {n}",
     "trajMode": "Trajectory display mode",
@@ -763,16 +766,14 @@
     "unpin": "Unpin",
     "pinFailed": "Failed to pin workspace",
     "pinnedState": "Pinned",
-    "deleteBody": "Delete “{name}”? Its {count} conversation(s) will be hidden from the sidebar (kept on disk). The directory itself is not touched.",
+    "deleteBody": "Delete “{name}”? Its {count} conversation(s) will be hidden from the sidebar (kept on disk). The directory itself is not touched. Re-add the same directory to bring them back.",
     "ungroupedRestore": "Restore to current workspace",
     "ungrouped": "Ungrouped",
     "ungroupedSessions": "Not in a workspace",
     "tasks": "Tasks",
     "tasksChat": "Chats",
     "tasksScheduled": "Scheduled runs",
-    "browse": "Browse...",
-    "ungroupedRestoreNoTarget": "Unarchive only — create a workspace to re-home",
-    "ungroupedHint": "Re-register the original directory to re-group these sessions"
+    "browse": "Browse..."
   },
   "approval": {
     "deny": "Deny",

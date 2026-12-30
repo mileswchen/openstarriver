@@ -58,6 +58,12 @@ files:
   # line 43 — same BUG-95 class: missing from the asar = "Cannot find module
   # './providerProbe'" crash on launch.
   - providerProbe.js
+  # WI-212 / engine split: main.js requires these local helpers (system-browser
+  # link routing, engine proxy/lifecycle) — same BUG-95 class: missing from the
+  # asar = "Cannot find module" crash on launch.
+  - openTarget.js
+  - engineProxy.js
+  - engineLifecycle.js
   - protocol.schema.json
   - preload.js
   # Linux window icon: main.js sets BrowserWindow.icon to this file — without
