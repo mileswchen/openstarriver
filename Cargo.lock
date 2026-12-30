@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "cordis-rslite"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "futures",
@@ -2776,7 +2776,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "starriver-acp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2792,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-acp-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -2800,7 +2800,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-agent-loop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-api-macro"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2832,7 +2832,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-browser"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chromiumoxide",
  "futures",
@@ -2846,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-compaction"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cordis-rslite",
  "futures",
@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-host"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-kernel"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-llm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-mcp-bridge"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cordis-rslite",
@@ -3061,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-memory"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cordis-rslite",
@@ -3077,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-memory-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3098,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-protocol-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-sandbox"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "starriver-kernel",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-secrets"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "keyring",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-session"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3164,7 +3164,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-session-persistence"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "cordis-rslite",
@@ -3184,7 +3184,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-skills"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "dashmap",
@@ -3201,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-tools"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "cordis-rslite",
@@ -3216,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "starriver-tui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "starriverd"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
