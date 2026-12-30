@@ -1166,6 +1166,10 @@ impl AppState {
                 self.run_started_at = self.run_started_at.or(Some(std::time::Instant::now()));
                 Ok(false)
             }
+            // WI-216 internal reconciliation receipt: the TUI's user echo is
+            // plain transcript text with no server identity to retire, so the
+            // receipt is a no-op here (rendered by nothing, mutates nothing).
+            UiEvent::UserMessageCommitted { .. } => Ok(false),
             UiEvent::TurnEnd {
                 session_id,
                 summary,
@@ -1260,7 +1264,7 @@ impl AppState {
                 self.mode = Mode::Approval;
                 Ok(false)
             }
-            // 逐字节实时一致（开放回合快照流）：TUI 同机富客户端，忽略。
+            // Byte-for-byte live consistency (open-turn snapshot stream): TUI is a same-machine rich client; ignore.
             UiEvent::TraceSnapshot { .. } => Ok(false),
 
         }

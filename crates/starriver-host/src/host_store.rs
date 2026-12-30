@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use cordis_rslite::EffectHandle;
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use starriver_kernel::json::JsonValue;
 use starriver_kernel::session::SessionEventOccurred;
 
@@ -18,6 +19,9 @@ pub struct WorkspaceView {
     pub title: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Pin stamp (ms epoch): Some = pinned, newer pins sort first; None =
+    /// unpinned (legacy created_at order). WI: workspace pin-to-top.
+    pub pinned_at: Option<i64>,
     pub session_ids: Vec<String>,
 }
 
@@ -54,6 +58,74 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Additive column migration tolerant of concurrent openers (BUG-P3):
+/// daemon + TUI can both observe the column missing and both issue the
+/// ALTER; the loser's "duplicate column name" is benign and ignored.
+/// Table/column names are internal constants, never user input.
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> anyhow::Result<()> {
+    let has = conn
+        .prepare(&format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}'"
+        ))?
+        .exists([])?;
+    if has {
+        return Ok(());
+    }
+    match conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+        [],
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// WI-258: per-value cap (serialized JSON UTF-8 bytes) for widget state.
+pub const WIDGET_STATE_VALUE_MAX: usize = 64 * 1024;
+/// WI-258: per-plugin total cap (sum of value_json bytes) for widget state.
+pub const WIDGET_STATE_PLUGIN_MAX: usize = 1024 * 1024;
+
+/// WI-258: store-level widget state errors. Quota variants carry the numbers
+/// the protocol surfaces; `Sqlite` wraps infrastructure failures.
+#[derive(Debug)]
+pub enum WidgetStateStoreError {
+    ValueTooLarge(usize),
+    Quota { used: usize, limit: usize },
+    Sqlite(String),
+}
+
+impl std::fmt::Display for WidgetStateStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ValueTooLarge(bytes) => write!(f, "value too large ({bytes} bytes)"),
+            Self::Quota { used, limit } => write!(f, "plugin state quota exceeded ({used}/{limit})"),
+            Self::Sqlite(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for WidgetStateStoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e.to_string())
+    }
+}
+
+/// WI-258: list-row metadata (no value payload — keeps responses small).
+#[derive(Debug, Clone)]
+pub struct WidgetStateKeyInfo {
+    pub key: String,
+    pub surface: String,
+    pub session_id: String,
+    pub bytes: usize,
+    pub updated_at: i64,
+}
+
 impl HostStore {
     /// Open (or create) the host store and register the bus projection
     /// listener for `session/event` occurrences.
@@ -64,13 +136,18 @@ impl HostStore {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let init = || -> anyhow::Result<Connection> {
         let db = Connection::open(&path)?;
         db.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             -- busy_timeout FIRST: it is per-connection and must be active
+             -- before journal_mode=WAL / CREATE TABLE take write locks, so
+             -- concurrent opens of a legacy DB wait for the lock instead of
+             -- failing 'database is locked' (BUG-P3).
+             PRAGMA journal_mode = WAL;
              -- WAL + NORMAL: consistent, and commits stop fsync-per-write
              -- (durability window widens to checkpoint intervals only).
              PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;
              -- Members cascade on group delete; do not rely on the
              -- SQLITE_DEFAULT_FOREIGN_KEYS build default.
              PRAGMA foreign_keys = ON;
@@ -105,37 +182,57 @@ impl HostStore {
                seq_watermark INTEGER NOT NULL DEFAULT 0,
                agent         TEXT,
                origin        TEXT
+             );
+             -- WI-258: host-managed plugin widget state (opaque-origin iframes
+             -- have no localStorage). Scope = (plugin, surface, session_id, key);
+             -- surface '' = plugin-global, session_id '' = tab/plugin-level.
+             CREATE TABLE IF NOT EXISTS widget_state (
+               plugin     TEXT NOT NULL,
+               surface    TEXT NOT NULL DEFAULT '',
+               session_id TEXT NOT NULL DEFAULT '',
+               key        TEXT NOT NULL,
+               value_json TEXT NOT NULL,
+               updated_at INTEGER NOT NULL,
+               PRIMARY KEY (plugin, surface, session_id, key)
              );",
         )?;
         // Additive migration for DBs created before the per-session execution
-        // mode: ALTER on open (idempotent check via table_info).
+        // mode: ALTER on open (idempotent, concurrent-open safe — BUG-P3).
         {
             let conn = Connection::open(&path)?;
-            let has_col = conn
-                .prepare("SELECT 1 FROM pragma_table_info('session_projcache') WHERE name = 'execution_mode'")?
-                .exists([])?;
-            if !has_col {
-                conn.execute(
-                    "ALTER TABLE session_projcache ADD COLUMN execution_mode TEXT",
-                    [],
-                )?;
-            }
-            let has_agent = conn
-                .prepare(
-                    "SELECT 1 FROM pragma_table_info('session_projcache') WHERE name = 'agent'",
-                )?
-                .exists([])?;
-            if !has_agent {
-                conn.execute("ALTER TABLE session_projcache ADD COLUMN agent TEXT", [])?;
-            }
+            // BUG-P3: busy_timeout is per-connection (not sticky like WAL), so
+            // this migration connection must set it too. Without it, concurrent
+            // opens of a legacy DB race on ALTER TABLE and fail immediately with
+            // "database is locked" instead of waiting for the write lock.
+            conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+            add_column_if_missing(&conn, "session_projcache", "execution_mode", "TEXT")?;
+            add_column_if_missing(&conn, "session_projcache", "agent", "TEXT")?;
             // WI-152: scheduled-run origin stamp (Tasks → Scheduled runs grouping).
-            let has_origin = conn
-                .prepare("SELECT 1 FROM pragma_table_info('session_projcache') WHERE name = 'origin'")?
-                .exists([])?;
-            if !has_origin {
-                conn.execute("ALTER TABLE session_projcache ADD COLUMN origin TEXT", [])?;
-            }
+            add_column_if_missing(&conn, "session_projcache", "origin", "TEXT")?;
+            // Workspace pin-to-top: NULL = unpinned; a pin stamps ms epoch so
+            // the pinned group sorts newest-pin-first without a second column.
+            add_column_if_missing(&conn, "workspaces", "pinned_at", "INTEGER")?;
         }
+        Ok(db)
+        };
+        // BUG-P3: schema init + migration are idempotent, but simultaneous
+        // opens of a legacy DB can hit a transient "database is locked" that
+        // busy_timeout does not retry (WAL journal-mode conversion / snapshot
+        // races). Retry with backoff so concurrent opens converge instead of
+        // failing the boot.
+        let db = {
+            let mut attempt: u64 = 0;
+            loop {
+                match init() {
+                    Ok(db) => break db,
+                    Err(e) if attempt < 40 && e.to_string().contains("database is locked") => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
         let db = Arc::new(Mutex::new(db));
 
         let projection_db = Arc::clone(&db);
@@ -273,6 +370,39 @@ impl HostStore {
         Ok(())
     }
 
+    /// Pin/unpin a workspace (sidebar pin-to-top). Pinning stamps `pinned_at`
+    /// with a strictly monotonic ms stamp so the pinned group sorts
+    /// newest-pin-first; unpinning clears it back to the legacy created_at
+    /// order.
+    pub fn set_workspace_pinned(&self, id: &str, pinned: bool) -> Result<(), String> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let now = now_ms();
+        // BUG-P1: raw now_ms() ties (two pins in the same millisecond) or
+        // goes backwards (NTP step), and the created_at tiebreak then sinks
+        // a fresh re-pin below older pins. Outrank every incumbent stamp so
+        // "newest pin on top" holds regardless of the wall clock. The MAX is
+        // folded into the UPDATE itself: one atomic statement, so even two
+        // processes pinning the same db concurrently cannot share a stamp.
+        // typeof guard: a corrupt TEXT stamp must not poison MAX (BUG-P2).
+        let sql = if pinned {
+            "UPDATE workspaces
+             SET pinned_at = MAX(?2, (SELECT COALESCE(MAX(pinned_at), 0) + 1
+                                      FROM workspaces
+                                      WHERE typeof(pinned_at) = 'integer')),
+                 updated_at = ?3
+             WHERE id = ?1"
+        } else {
+            "UPDATE workspaces SET pinned_at = NULL, updated_at = ?3 WHERE id = ?1"
+        };
+        let updated = conn
+            .execute(sql, rusqlite::params![id, now, now])
+            .map_err(|e| e.to_string())?;
+        if updated == 0 {
+            return Err("workspace not found".into());
+        }
+        Ok(())
+    }
+
     pub fn delete_workspace(&self, id: &str) -> Result<(), String> {
         let conn = self.db.lock().expect("host store poisoned");
         conn.execute("DELETE FROM workspaces WHERE id = ?1", [id])
@@ -292,14 +422,22 @@ impl HostStore {
         let mut stmt = conn
             .prepare(
                 "SELECT w.id, w.path, w.title, w.created_at, w.updated_at,
-                        m.session_id
+                        m.session_id, w.pinned_at
                  FROM workspaces w
                  LEFT JOIN workspace_members m ON m.workspace_id = w.id
-                 ORDER BY w.created_at, m.position",
+                 ORDER BY (typeof(w.pinned_at) <> 'integer'), w.pinned_at DESC, w.created_at, m.position",
             )
             .expect("prepare workspaces");
         let rows = stmt
             .query_map([], |row| {
+                // BUG-P2: a corrupt non-integer pinned_at must degrade to
+                // "unpinned", not error the row out of existence —
+                // rows.flatten() below would silently hide the workspace.
+                let pinned_at = match row.get::<_, rusqlite::types::Value>(6)? {
+                    rusqlite::types::Value::Integer(v) => Some(v),
+                    rusqlite::types::Value::Text(s) => s.parse::<i64>().ok(),
+                    _ => None,
+                };
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -307,12 +445,13 @@ impl HostStore {
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, Option<String>>(5)?,
+                    pinned_at,
                 ))
             })
             .expect("query workspaces");
         let mut by_id: Vec<(WorkspaceView, Vec<String>)> = Vec::new();
         for row in rows.flatten() {
-            let (id, path, title, created_at, updated_at, session_id) = row;
+            let (id, path, title, created_at, updated_at, session_id, pinned_at) = row;
             if let Some(entry) = by_id.iter_mut().find(|(w, _)| w.id == id) {
                 if let Some(session_id) = session_id {
                     entry.1.push(session_id);
@@ -325,6 +464,7 @@ impl HostStore {
                         title,
                         created_at,
                         updated_at,
+                        pinned_at,
                         session_ids: Vec::new(),
                     },
                     session_id.into_iter().collect(),
@@ -401,7 +541,7 @@ impl HostStore {
         self.attach_session(&workspace_id, session_id)
     }
 
- /// Stamp a fresh session's execution mode (binding: chosen at creation,
+    /// Stamp a fresh session's execution mode (binding: chosen at creation,
     /// locked for the session's life). Write-once — a later stamp for the same
     /// session is ignored, so the first execute fixes the mode.
     pub fn stamp_execution_mode(&self, session_id: &str, mode: &str) -> Result<(), String> {
@@ -442,6 +582,22 @@ impl HostStore {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Whether any projection row exists for the session — i.e. an earlier
+    /// execute attempt already stamped it (agent/mode/workspace/origin).
+    /// Plugin platform P1: the creation-time anchor for write-once origin —
+    /// a first turn that failed before writing its log still counts as
+    /// created (its agent stamp proves it), so a later plugin continuation
+    /// never re-brands the session.
+    pub fn session_projection_exists(&self, session_id: &str) -> bool {
+        let conn = self.db.lock().expect("host store poisoned");
+        conn.query_row(
+            "SELECT 1 FROM session_projcache WHERE session_id = ?1",
+            [session_id],
+            |_| Ok(()),
+        )
+        .is_ok()
     }
 
     /// The session's locked execution mode; `None` for sessions created before
@@ -704,6 +860,156 @@ impl HostStore {
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
     }
+
+    /// WI-258: upsert one widget-state value with quota enforcement. The value
+    /// byte cap and the per-plugin total cap are checked inside one transaction
+    /// on the single connection, so concurrent sets cannot oversell and a
+    /// rejected write leaves the prior value intact. Returns the stored bytes.
+    pub fn widget_state_set(
+        &self,
+        plugin: &str,
+        surface: &str,
+        session_id: &str,
+        key: &str,
+        value_json: &str,
+        now_ms: i64,
+    ) -> Result<usize, WidgetStateStoreError> {
+        let bytes = value_json.len();
+        if bytes > WIDGET_STATE_VALUE_MAX {
+            return Err(WidgetStateStoreError::ValueTooLarge(bytes));
+        }
+        let conn = self.db.lock().expect("host store poisoned");
+        let tx = conn.unchecked_transaction()?;
+        // Byte-accurate sizes: length(CAST(... AS BLOB)) counts UTF-8 bytes,
+        // not characters (length() on TEXT counts chars).
+        let old: i64 = tx
+            .query_row(
+                "SELECT length(CAST(value_json AS BLOB)) FROM widget_state
+                 WHERE plugin = ?1 AND surface = ?2 AND session_id = ?3 AND key = ?4",
+                rusqlite::params![plugin, surface, session_id, key],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let total: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(length(CAST(value_json AS BLOB))), 0)
+             FROM widget_state WHERE plugin = ?1",
+            [plugin],
+            |row| row.get(0),
+        )?;
+        let projected = (total - old) as usize + bytes;
+        if projected > WIDGET_STATE_PLUGIN_MAX {
+            return Err(WidgetStateStoreError::Quota {
+                used: projected,
+                limit: WIDGET_STATE_PLUGIN_MAX,
+            });
+        }
+        tx.execute(
+            "INSERT INTO widget_state (plugin, surface, session_id, key, value_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(plugin, surface, session_id, key)
+             DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            rusqlite::params![plugin, surface, session_id, key, value_json, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(bytes)
+    }
+
+    /// WI-258: read one value (raw JSON text + updated_at), or None if absent.
+    pub fn widget_state_get(
+        &self,
+        plugin: &str,
+        surface: &str,
+        session_id: &str,
+        key: &str,
+    ) -> Result<Option<(String, i64)>, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let row = conn
+            .query_row(
+                "SELECT value_json, updated_at FROM widget_state
+                 WHERE plugin = ?1 AND surface = ?2 AND session_id = ?3 AND key = ?4",
+                rusqlite::params![plugin, surface, session_id, key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// WI-258: delete one value (idempotent). Returns whether a row existed.
+    pub fn widget_state_delete(
+        &self,
+        plugin: &str,
+        surface: &str,
+        session_id: &str,
+        key: &str,
+    ) -> Result<bool, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let n = conn.execute(
+            "DELETE FROM widget_state
+             WHERE plugin = ?1 AND surface = ?2 AND session_id = ?3 AND key = ?4",
+            rusqlite::params![plugin, surface, session_id, key],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// WI-258: list key metadata for a plugin, optionally narrowed by surface
+    /// and/or session_id. Never returns value payloads (keeps responses small).
+    pub fn widget_state_list(
+        &self,
+        plugin: &str,
+        surface: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Vec<WidgetStateKeyInfo>, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let mut sql = String::from(
+            "SELECT key, surface, session_id, length(CAST(value_json AS BLOB)), updated_at
+             FROM widget_state WHERE plugin = ?1",
+        );
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = vec![Box::new(plugin.to_string())];
+        if let Some(surface) = surface {
+            sql.push_str(" AND surface = ?2");
+            params.push(Box::new(surface.to_string()));
+        }
+        if let Some(session_id) = session_id {
+            sql.push_str(if surface.is_some() { " AND session_id = ?3" } else { " AND session_id = ?2" });
+            params.push(Box::new(session_id.to_string()));
+        }
+        sql.push_str(" ORDER BY updated_at DESC, key ASC");
+        let refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(refs.as_slice(), |row| {
+                Ok(WidgetStateKeyInfo {
+                    key: row.get(0)?,
+                    surface: row.get(1)?,
+                    session_id: row.get(2)?,
+                    bytes: row.get::<_, i64>(3)? as usize,
+                    updated_at: row.get(4)?,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    /// WI-258: total bytes currently stored for a plugin (quota introspection).
+    pub fn widget_state_usage_bytes(&self, plugin: &str) -> Result<usize, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(length(CAST(value_json AS BLOB))), 0)
+             FROM widget_state WHERE plugin = ?1",
+            [plugin],
+            |row| row.get(0),
+        )?;
+        Ok(total as usize)
+    }
+
+    /// WI-258: drop every state row owned by a plugin (uninstall cleanup).
+    pub fn widget_state_delete_for_plugin(&self, plugin: &str) -> Result<usize, WidgetStateStoreError> {
+        let conn = self.db.lock().expect("host store poisoned");
+        let n = conn.execute("DELETE FROM widget_state WHERE plugin = ?1", [plugin])?;
+        Ok(n)
+    }
 }
 
 fn ensure_projcache_row(conn: &Connection, session_id: &str) -> Result<(), rusqlite::Error> {
@@ -854,6 +1160,221 @@ mod tests {
             .is_err());
     }
 
+    /// Pin-to-top: pinned workspaces sort above the rest, newest pin first;
+    /// unpinning drops back to the legacy created_at order.
+    #[test]
+    fn workspace_pin_sorts_pinned_first_newest_on_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        let mut ids = Vec::new();
+        for name in ["alpha", "beta", "gamma"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            let (id, _) = store.resolve_workspace(path.to_str().unwrap()).unwrap();
+            ids.push(id);
+            // created_at is ms-granular; space the births so the unpinned
+            // order is deterministic.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let titles = || -> Vec<String> {
+            store.list_workspaces().into_iter().map(|w| w.title).collect()
+        };
+        assert_eq!(titles(), vec!["alpha", "beta", "gamma"]);
+
+        store.set_workspace_pinned(&ids[1], true).unwrap();
+        assert_eq!(titles(), vec!["beta", "alpha", "gamma"]);
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.set_workspace_pinned(&ids[0], true).unwrap();
+        assert_eq!(titles(), vec!["alpha", "beta", "gamma"]); // newest pin on top
+        assert!(store.list_workspaces()[0].pinned_at.is_some());
+
+        // Rename keeps the pin.
+        store.rename_workspace(&ids[0], "alpha-renamed").unwrap();
+        assert_eq!(titles()[0], "alpha-renamed");
+        assert!(store.list_workspaces()[0].pinned_at.is_some());
+
+        store.set_workspace_pinned(&ids[0], false).unwrap();
+        assert_eq!(titles(), vec!["beta", "alpha-renamed", "gamma"]);
+        store.set_workspace_pinned(&ids[1], false).unwrap();
+        assert_eq!(titles(), vec!["alpha-renamed", "beta", "gamma"]);
+        assert!(store.list_workspaces().iter().all(|w| w.pinned_at.is_none()));
+    }
+
+    #[test]
+    fn workspace_pin_unknown_id_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        let err = store.set_workspace_pinned("/no/such/ws", true).unwrap_err();
+        assert_eq!(err, "workspace not found");
+    }
+
+    /// The pinned_at ALTER is idempotent: reopening an already-migrated (and
+    /// already-pinned) store keeps the pin and does not fail on the column.
+    #[test]
+    fn workspace_pin_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("host.db");
+        let path = dir.path().join("proj");
+        std::fs::create_dir_all(&path).unwrap();
+        let id = {
+            let store = HostStore::open(db.clone(), EventBus::new()).unwrap();
+            let (id, _) = store.resolve_workspace(path.to_str().unwrap()).unwrap();
+            store.set_workspace_pinned(&id, true).unwrap();
+            id
+        };
+        let store = HostStore::open(db, EventBus::new()).unwrap();
+        let views = store.list_workspaces();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].id, id);
+        assert!(views[0].pinned_at.is_some());
+    }
+
+    /// BUG-P1 regression: re-pinning must ALWAYS hoist the workspace to the
+    /// top of the pinned group. Raw `now_ms()` stamps broke "newest pin on
+    /// top" whenever the wall clock tied an existing stamp (two pins in the
+    /// same millisecond) or stepped backwards (NTP correction): the re-pin
+    /// then stamped a value <= the incumbent and the row sank instead of
+    /// rising. The skew below stands in for both cases deterministically.
+    #[test]
+    fn workspace_pin_repin_always_hoists_even_with_skewed_stamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        let mut ids = Vec::new();
+        for name in ["alpha", "beta"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            let (id, _) = store.resolve_workspace(path.to_str().unwrap()).unwrap();
+            ids.push(id);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        store.set_workspace_pinned(&ids[0], true).unwrap();
+        store.set_workspace_pinned(&ids[1], true).unwrap();
+        // Existing stamps ahead of the wall clock (same-ms tie / clock step).
+        let future = now_ms() + 10_000;
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE workspaces SET pinned_at = ?1", [future])
+            .unwrap();
+        store.set_workspace_pinned(&ids[1], true).unwrap();
+        let views = store.list_workspaces();
+        assert_eq!(views[0].id, ids[1], "re-pinned workspace must hoist to top");
+        assert!(
+            views[0].pinned_at.unwrap() > future,
+            "fresh stamp must outrank every incumbent stamp"
+        );
+    }
+
+    /// BUG-P1 companion: rapid successive pins must never share a stamp,
+    /// otherwise the created_at tiebreak silently reorders the pinned group.
+    #[test]
+    fn workspace_pin_stamps_are_strictly_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        let mut stamps = Vec::new();
+        for i in 0..6 {
+            let path = dir.path().join(format!("ws{i}"));
+            std::fs::create_dir_all(&path).unwrap();
+            let (id, _) = store.resolve_workspace(path.to_str().unwrap()).unwrap();
+            store.set_workspace_pinned(&id, true).unwrap();
+            stamps.push(store.list_workspaces()[0].pinned_at.unwrap());
+        }
+        for pair in stamps.windows(2) {
+            assert!(pair[1] > pair[0], "pin stamps must strictly increase: {stamps:?}");
+        }
+    }
+
+    /// BUG-P2 regression: a non-integer pinned_at (corrupt row, hand-edited
+    /// db, future schema drift) must not make the whole workspace vanish
+    /// from the sidebar — rows.flatten() silently dropped the errored row.
+    /// It must also degrade to the UNPINNED group in the sort order, not
+    /// hijack the top slot (TEXT sorts above INTEGER in SQLite DESC).
+    #[test]
+    fn workspace_pin_corrupt_stamp_does_not_hide_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        let mut ids = Vec::new();
+        for name in ["proj", "other"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            let (id, _) = store.resolve_workspace(path.to_str().unwrap()).unwrap();
+            ids.push(id);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        store.set_workspace_pinned(&ids[0], true).unwrap();
+        store.set_workspace_pinned(&ids[1], true).unwrap();
+        store
+            .db
+            .lock()
+            .unwrap()
+            .execute("UPDATE workspaces SET pinned_at = 'garbage' WHERE id = ?1", [&ids[0]])
+            .unwrap();
+        let views = store.list_workspaces();
+        assert_eq!(views.len(), 2, "corrupt stamp must not drop the workspace");
+        // The intact pin stays on top; the corrupt row falls back to the
+        // unpinned group (created_at order) instead of sorting above it.
+        assert_eq!(views[0].id, ids[1]);
+        assert_eq!(views[1].id, ids[0]);
+        assert!(views[1].pinned_at.is_none());
+    }
+
+    /// BUG-P3 regression: the check-then-ALTER migration races when two
+    /// processes open the same legacy db at once (daemon + TUI): both see
+    /// the column missing, both ALTER, the loser dies with "duplicate
+    /// column name" and the store fails to open.
+    #[test]
+    fn workspace_pin_migration_survives_concurrent_open() {
+        use std::sync::{Arc, Barrier};
+        for round in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("host.db");
+            // Legacy schema: workspaces without pinned_at, projcache without
+            // execution_mode — every racer must run the additive ALTERs.
+            Connection::open(&db)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE workspaces (
+                       id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+                       title TEXT NOT NULL, created_at INTEGER NOT NULL,
+                       updated_at INTEGER NOT NULL);
+                     CREATE TABLE session_projcache (
+                       session_id TEXT PRIMARY KEY, title TEXT, title_source TEXT,
+                       workspace_id TEXT, archived_at INTEGER,
+                       message_count INTEGER NOT NULL DEFAULT 0,
+                       seq_watermark INTEGER NOT NULL DEFAULT 0);",
+                )
+                .unwrap();
+            let barrier = Arc::new(Barrier::new(4));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let db = db.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    HostStore::open(db, EventBus::new())
+                }));
+            }
+            let errs: Vec<String> = handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter_map(|r| r.err().map(|e| e.to_string()))
+                .collect();
+            assert!(errs.is_empty(), "round {round}: concurrent open failed: {errs:?}");
+        }
+    }
+
+    /// BUG-P3: the open retry loop must only swallow transient lock errors.
+    /// A non-lock failure (here: the path is a directory, not a SQLite file)
+    /// propagates immediately instead of being retried or masked.
+    #[test]
+    fn open_propagates_non_lock_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = HostStore::open(dir.path().to_path_buf(), EventBus::new());
+        assert!(result.is_err(), "opening a directory as a DB must fail");
+    }
+
     /// BUG-44 regression: `stamp_execution_mode` is documented write-once
     /// ("the first execute fixes the mode") and `restore_session_row` is the
     /// cold-rebuild path run by projection reconciliation on every session
@@ -982,17 +1503,33 @@ mod tests {
         // — the projection must clear the pin so fallback titles apply again.
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
-        upsert_title(&store.db.lock().unwrap(), "s1", Some("Pinned".into()), Some("user".into()))
-            .unwrap();
+        upsert_title(
+            &store.db.lock().unwrap(),
+            "s1",
+            Some("Pinned".into()),
+            Some("user".into()),
+        )
+        .unwrap();
         upsert_title(&store.db.lock().unwrap(), "s1", None, Some("user".into())).unwrap();
         let rows = store.list_sessions(false);
         let row = rows.iter().find(|r| r.session_id == "s1").unwrap();
         assert_eq!(row.title, None);
         assert_eq!(row.title_source, None);
         // A non-user null event must NOT clear a pin.
-        upsert_title(&store.db.lock().unwrap(), "s1", Some("Pinned".into()), Some("user".into()))
-            .unwrap();
-        upsert_title(&store.db.lock().unwrap(), "s1", None, Some("fallback".into())).unwrap();
+        upsert_title(
+            &store.db.lock().unwrap(),
+            "s1",
+            Some("Pinned".into()),
+            Some("user".into()),
+        )
+        .unwrap();
+        upsert_title(
+            &store.db.lock().unwrap(),
+            "s1",
+            None,
+            Some("fallback".into()),
+        )
+        .unwrap();
         let rows = store.list_sessions(false);
         let row = rows.iter().find(|r| r.session_id == "s1").unwrap();
         assert_eq!(row.title.as_deref(), Some("Pinned"));
@@ -1054,7 +1591,7 @@ mod tests {
 
     #[test]
     fn execution_mode_stamp_is_write_once() {
- // binding: the first execute stamps and locks — later stamps do not
+        // binding: the first execute stamps and locks — later stamps do not
         // change the value; sessions predating the binding read None.
         let dir = tempfile::tempdir().unwrap();
         let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
@@ -1226,12 +1763,8 @@ mod round5_tests {
         let ws_b = dir.path().join("project-b");
         std::fs::create_dir_all(&ws_a).unwrap();
         std::fs::create_dir_all(&ws_b).unwrap();
-        let (a, _) = store
-            .resolve_workspace(ws_a.to_str().unwrap())
-            .unwrap();
-        let (b, _) = store
-            .resolve_workspace(ws_b.to_str().unwrap())
-            .unwrap();
+        let (a, _) = store.resolve_workspace(ws_a.to_str().unwrap()).unwrap();
+        let (b, _) = store.resolve_workspace(ws_b.to_str().unwrap()).unwrap();
 
         store.attach_session(&a, "s-move").unwrap();
         store.insert_before(&b, "s-move", None).unwrap();
@@ -1240,5 +1773,123 @@ mod round5_tests {
             Some(b.clone()),
             "moving a session across workspaces must move the projcache row too"
         );
+    }
+
+    // ── WI-258: widget_state ──────────────────────────────────────────────
+
+    /// A JSON string value of exactly `n` UTF-8 bytes (n >= 2).
+    fn json_str_bytes(n: usize) -> String {
+        format!("\"{}\"", "a".repeat(n - 2))
+    }
+
+    #[test]
+    fn widget_state_set_get_delete_list_roundtrip_and_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        // plugin-global (surface '', session '')
+        store.widget_state_set("demo", "", "", "mode", "\"rigorous\"", 100).unwrap();
+        // tab-scoped
+        store.widget_state_set("demo", "workbench", "", "cols", "[1,2]", 200).unwrap();
+        // session-scoped
+        store.widget_state_set("demo", "workbench", "s1", "run", "\"r-1\"", 300).unwrap();
+
+        assert_eq!(
+            store.widget_state_get("demo", "", "", "mode").unwrap(),
+            Some(("\"rigorous\"".to_string(), 100))
+        );
+        assert_eq!(store.widget_state_get("demo", "", "", "absent").unwrap(), None);
+        // scope isolation: same key, different surface/session is a different row
+        assert_eq!(store.widget_state_get("demo", "workbench", "", "mode").unwrap(), None);
+
+        // upsert overwrites value + timestamp
+        store.widget_state_set("demo", "", "", "mode", "\"fast\"", 400).unwrap();
+        assert_eq!(
+            store.widget_state_get("demo", "", "", "mode").unwrap(),
+            Some(("\"fast\"".to_string(), 400))
+        );
+
+        // list: all 3 keys for the plugin; narrowed by surface/session
+        let all = store.widget_state_list("demo", None, None).unwrap();
+        assert_eq!(all.len(), 3);
+        let tab = store.widget_state_list("demo", Some("workbench"), None).unwrap();
+        assert_eq!(tab.len(), 2);
+        let sess = store.widget_state_list("demo", Some("workbench"), Some("s1")).unwrap();
+        assert_eq!(sess.len(), 1);
+        assert_eq!(sess[0].key, "run");
+        assert_eq!(sess[0].bytes, "\"r-1\"".len());
+
+        // delete is idempotent
+        assert!(store.widget_state_delete("demo", "", "", "mode").unwrap());
+        assert!(!store.widget_state_delete("demo", "", "", "mode").unwrap());
+        assert_eq!(store.widget_state_get("demo", "", "", "mode").unwrap(), None);
+    }
+
+    #[test]
+    fn widget_state_value_cap_rejects_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        // exactly the cap is allowed
+        let max = json_str_bytes(WIDGET_STATE_VALUE_MAX);
+        store.widget_state_set("demo", "", "", "big", &max, 1).unwrap();
+        // one byte over → ValueTooLarge, prior value intact
+        let over = json_str_bytes(WIDGET_STATE_VALUE_MAX + 1);
+        let err = store.widget_state_set("demo", "", "", "big", &over, 2).unwrap_err();
+        assert!(matches!(err, WidgetStateStoreError::ValueTooLarge(b) if b == WIDGET_STATE_VALUE_MAX + 1));
+        assert_eq!(store.widget_state_get("demo", "", "", "big").unwrap().unwrap().0, max);
+    }
+
+    #[test]
+    fn widget_state_plugin_quota_no_oversell_and_original_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        // fill to exactly 1MB with 16 max-size values
+        let chunk = json_str_bytes(WIDGET_STATE_VALUE_MAX);
+        for i in 0..16 {
+            store.widget_state_set("demo", "", "", &format!("k{i}"), &chunk, i).unwrap();
+        }
+        assert_eq!(store.widget_state_usage_bytes("demo").unwrap(), WIDGET_STATE_PLUGIN_MAX);
+        // one more byte over the total → Quota, nothing written
+        let err = store.widget_state_set("demo", "", "", "extra", "\"\"", 99).unwrap_err();
+        assert!(matches!(err, WidgetStateStoreError::Quota { limit, .. } if limit == WIDGET_STATE_PLUGIN_MAX));
+        assert_eq!(store.widget_state_usage_bytes("demo").unwrap(), WIDGET_STATE_PLUGIN_MAX);
+        assert_eq!(store.widget_state_get("demo", "", "", "extra").unwrap(), None);
+        // overwriting an existing key does not double-count (old bytes subtracted)
+        store.widget_state_set("demo", "", "", "k0", &chunk, 100).unwrap();
+        assert_eq!(store.widget_state_usage_bytes("demo").unwrap(), WIDGET_STATE_PLUGIN_MAX);
+        // another plugin has its own budget
+        store.widget_state_set("other", "", "", "x", &chunk, 1).unwrap();
+        assert_eq!(store.widget_state_usage_bytes("other").unwrap(), WIDGET_STATE_VALUE_MAX);
+    }
+
+    #[test]
+    fn widget_state_quota_counts_utf8_bytes_not_chars() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HostStore::open(dir.path().join("host.db"), EventBus::new()).unwrap();
+        // "中文" = 2 quote bytes + 6 UTF-8 bytes = 8 bytes (4 chars)
+        let v = "\"中文\"";
+        assert_eq!(v.len(), 8);
+        store.widget_state_set("demo", "", "", "k", v, 1).unwrap();
+        assert_eq!(store.widget_state_usage_bytes("demo").unwrap(), 8);
+        assert_eq!(store.widget_state_list("demo", None, None).unwrap()[0].bytes, 8);
+    }
+
+    #[test]
+    fn widget_state_delete_for_plugin_and_persistence_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("host.db");
+        {
+            let store = HostStore::open(db.clone(), EventBus::new()).unwrap();
+            store.widget_state_set("demo", "", "", "a", "1", 1).unwrap();
+            store.widget_state_set("demo", "tab", "s", "b", "2", 2).unwrap();
+            store.widget_state_set("keep", "", "", "c", "3", 3).unwrap();
+        }
+        // reopen → durable recovery
+        let store = HostStore::open(db.clone(), EventBus::new()).unwrap();
+        assert_eq!(store.widget_state_get("demo", "", "", "a").unwrap(), Some(("1".to_string(), 1)));
+        assert_eq!(store.widget_state_get("demo", "tab", "s", "b").unwrap(), Some(("2".to_string(), 2)));
+        // uninstall cleanup drops only the target plugin
+        assert_eq!(store.widget_state_delete_for_plugin("demo").unwrap(), 2);
+        assert_eq!(store.widget_state_list("demo", None, None).unwrap().len(), 0);
+        assert_eq!(store.widget_state_get("keep", "", "", "c").unwrap(), Some(("3".to_string(), 3)));
     }
 }

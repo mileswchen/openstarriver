@@ -68,6 +68,12 @@ pub struct AgentOptions {
     /// `None` = the loop's default (666); filled from
     /// `agent.turn_tool_call_budget` settings (same next-run semantics).
     pub turn_tool_call_budget: Option<u32>,
+    /// Advisory repeat-tool reminder (repeat-tool-reminder parity): counts
+    /// consecutive identical tool calls and injects a gentle→detailed notice at
+    /// thresholds, never blocking. `None` = engine defaults (enabled,
+    /// thresholds [3,5,8], no filters, 500-char preview); filled from
+    /// `agent.repeat_tool_reminder` settings (same next-run semantics).
+    pub repeat_reminder: Option<RepeatReminderOptions>,
     /// WI-1: image cold/hot projection config. `None` = projection disabled
     /// (Image blocks pass through exactly as logged).
     pub image_projection: Option<ImageProjectionConfig>,
@@ -81,6 +87,36 @@ pub struct AgentOptions {
     /// WI-9: compaction tuning knobs (pruner budgets + retry counts);
  /// `None` fields keep the engine defaults (compaction-basic).
     pub compaction_tuning: Option<CompactionTuning>,
+    /// WI-205: in-step pressure observation threshold (estimated tokens).
+    /// When a single tool result landing in-step estimates at or above this
+    /// value, the loop emits a non-surface `compaction/pressure-signal` ledger
+    /// event + a warn log — an early-warning marker at bloat time, NOT a
+    /// compaction trigger (the authoritative pressure check stays at the step
+    /// boundary). `None` = the loop default
+    /// (`starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST`, 10_000).
+    pub in_step_pressure_signal_est: Option<u64>,
+}
+
+/// Advisory repeat-tool-reminder configuration (reference repeat-tool-reminder
+/// parity). All `Option` — unset fields keep engine defaults: enabled,
+/// thresholds `[3,5,8]`, no include/exclude filters, 500-char argument
+/// preview. The reminder is purely advisory: it injects a notice at the
+/// configured consecutive-identical-call counts and never blocks a call.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RepeatReminderOptions {
+    /// Master switch. `None` = enabled.
+    pub enabled: Option<bool>,
+    /// Consecutive-identical-call counts that fire a reminder (gentle at the
+    /// smallest, detailed at the rest). Must be non-empty, each ≥ 2, unique.
+    pub thresholds: Option<Vec<u32>>,
+    /// Wildcard (`*`) tool-name patterns to track. Empty/`None` = all tools.
+    pub include: Option<Vec<String>>,
+    /// Wildcard tool-name patterns to ignore transparently (neither count nor
+    /// reset the chain). Applied before `include`.
+    pub exclude: Option<Vec<String>>,
+    /// Cap on the argument-preview text in the detailed reminder (the
+    /// detection key always uses the full canonical arguments). `None` = 500.
+    pub args_preview_chars: Option<usize>,
 }
 
 /// WI-9: compaction tuning knobs (compaction-basic + tool-result-pruner
@@ -100,6 +136,15 @@ pub struct CompactionTuning {
  /// Retries after a confirmed context-window overflow (
     /// maxOverflowRetries, default 1; 0 disables recovery).
     pub max_overflow_retries: Option<u32>,
+    /// 2026-10-26 (WI-201 follow-up): absolute ceiling on the pressure
+    /// trigger — the effective threshold becomes
+    /// min(thresholdRatio × contextWindow, this cap). The builtin window
+    /// table now states true model capacity (glm-5.3 family = 1M), so this
+    /// cap carries the anti-bloat guard the table used to encode by
+    /// under-declaring windows (the 2026-10-14 incident's 102k poisoned
+    /// context is why the guard exists). Default 200k; bypassed like the
+    /// ratio — only the Pressure trigger compares against it.
+    pub compaction_context_cap: Option<u64>,
 }
 
 /// WI-1/WI-159: cold/hot projection knobs (`maxImagesPerRequest` /
@@ -113,10 +158,15 @@ pub struct ImageProjectionConfig {
     /// (what actually rides the request ≈ 4/3 of the normalized payload). 0
     /// together with `max_images: 0` is the text-only stamp.
     pub max_request_bytes: u64,
-    /// WI-152 S2: whether `reload_image` pulls may force images hot. Text-only
-    /// runs (hot override `(0, 0)`) disable reload: a pulled image would put
+    /// WI-152 S2: whether `reload_image` pulls may force images hot. Declared
+    /// text-only runs disable reload entirely: a pulled image would put
     /// image data on the wire, and cold placeholders must not advertise it.
     pub allow_reload: bool,
+    /// per-model declaration: `true` = the activated variant is
+    /// declared text-only. Request assembly rejects ANY image block (user
+    /// message, history, tool output) with an explicit error naming the
+    /// model, instead of putting image data on the wire.
+    pub reject_images: bool,
 }
 
 impl ImageProjectionConfig {
@@ -137,6 +187,7 @@ impl Default for ImageProjectionConfig {
             max_images: 8,
             max_request_bytes: 4 * 1024 * 1024,
             allow_reload: true,
+            reject_images: false,
         }
     }
 }
@@ -929,7 +980,7 @@ mod tests {
             id: MessageId(id.into()),
             role: crate::llm::MessageRole::User,
             content: vec![crate::llm::ContentBlock::Text("hi".into())],
-            source: crate::llm::MessageSource::User,
+            source: crate::llm::MessageSource::user(),
         }
     }
 

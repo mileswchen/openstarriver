@@ -25,6 +25,9 @@ pub struct ToolCallStep<'a> {
     pub agent_id: &'a str,
     pub turn: u64,
     pub step: u64,
+    /// WI-205: resolved in-step pressure observation threshold (estimated
+    /// tokens) for this step's tool results. See `append_tool_result`.
+    pub pressure_signal_est: u64,
 }
 
 /// One model call ready to schedule.
@@ -118,7 +121,7 @@ pub async fn execute_tool_calls(
         concluded |= outcome.concluded;
         if outcome.aborted {
             for call in planned[next..].iter() {
-                append_skipped(step.session, step.turn, step.step, call);
+                append_skipped(step.session, step.turn, step.step, call, step.pressure_signal_est);
             }
             return Ok(concluded);
         }
@@ -281,10 +284,10 @@ async fn run_group(
         // call row already exists): close each with an aborted result so the
         // transcript has no dangling calls.
         for index in committed..started {
-            append_aborted_result(step.session, step.turn, step.step, &group[index], call_seqs[index]);
+            append_aborted_result(step.session, step.turn, step.step, &group[index], call_seqs[index], step.pressure_signal_est);
         }
         for call in group.iter().skip(started) {
-            append_skipped(step.session, step.turn, step.step, call);
+            append_skipped(step.session, step.turn, step.step, call, step.pressure_signal_est);
         }
         return Ok(GroupOutcome {
             consumed: group.len(),
@@ -339,6 +342,7 @@ async fn commit_ready(
             result.clone(),
             call_seqs[*committed],
             meta,
+            step.pressure_signal_est,
         );
         for context in result.additional_contexts() {
             accept_context(context.clone());
@@ -386,6 +390,7 @@ fn append_tool_result(
     result: ToolExecutionResult,
     call_seq: u64,
     meta: Option<serde_json::Value>,
+    signal_est: u64,
 ) {
     let message = Message {
         id: mint_message_id(),
@@ -418,7 +423,7 @@ fn append_tool_result(
         // persisted for client-side card narrowing, never sent to the model.
         data.push(("meta".into(), JsonValue::from_serde_json(meta)));
     }
-    session
+    let landed = session
         .append_with(
             "tool/result",
             JsonValue::Object(data),
@@ -428,9 +433,42 @@ fn append_tool_result(
             },
         )
         .expect("tool/result append failed");
+
+    // WI-205: in-step pressure observation (observation-only, no interception).
+    // A large tool result landing mid-step is an early-warning marker for
+    // context bloat — the authoritative pressure verdict stays at the step
+    // boundary (`compact_if_needed`). Emits a NON-surface ledger event (never
+    // enters the model input, never splits a tool pair) plus a warn log, so
+    // bloat is visible at the moment it happens rather than only at the next
+    // overflow. `signal_est` is the resolved configurable threshold.
+    let result_est = starriver_compaction::estimate_message_tokens(&message);
+    if result_est >= signal_est {
+        let _ = session.append(
+            "compaction/pressure-signal",
+            JsonValue::Object(vec![
+                ("turn".into(), JsonValue::UInt(turn)),
+                ("step".into(), JsonValue::UInt(step)),
+                (
+                    "callId".into(),
+                    JsonValue::String(call.exec.call_id.0.clone()),
+                ),
+                ("toolName".into(), JsonValue::String(call.exec.name.clone())),
+                ("resultEst".into(), JsonValue::UInt(result_est)),
+                ("seq".into(), JsonValue::UInt(landed.seq)),
+            ]),
+        );
+        tracing::warn!(
+            turn,
+            step,
+            call_id = %call.exec.call_id.0,
+            tool_name = %call.exec.name,
+            result_est,
+            "in-step pressure signal: large tool result landed"
+        );
+    }
 }
 
-fn append_skipped(session: &Session, turn: u64, step: u64, call: &PlannedCall) {
+fn append_skipped(session: &Session, turn: u64, step: u64, call: &PlannedCall, signal_est: u64) {
     let call_seq = append_tool_call(session, turn, step, call);
     let result = ToolExecutionResult::Failure {
         error: starriver_kernel::tools::ToolFailure {
@@ -442,7 +480,7 @@ fn append_skipped(session: &Session, turn: u64, step: u64, call: &PlannedCall) {
         )],
         additional_contexts: Vec::new(),
     };
-    append_tool_result(session, turn, step, call, result, call_seq, None);
+    append_tool_result(session, turn, step, call, result, call_seq, None, signal_est);
 }
 
 /// BUG-135: per-turn `reload_image` storm accounting. Pattern-locked models
@@ -597,16 +635,39 @@ impl TurnRepeatGuard {
     }
 }
 
-/// Whitespace-normalized tool+arguments identity: re-serialized variants of
-/// the same call count as repeats.
-pub fn call_signature(name: &str, arguments: &JsonValue) -> String {
-    let flat = arguments
+/// Deep-key-sorted canonical JSON of a tool's arguments: object keys are
+/// sorted recursively so property-order variants of the same call serialize
+/// identically (repeat-tool-reminder parity). Array order is preserved
+/// (semantically meaningful); string contents are preserved verbatim — unlike
+/// the old whitespace-stripping normalization, which incorrectly merged
+/// `"a b"` with `"ab"`.
+pub fn canonical_arguments(arguments: &JsonValue) -> String {
+    deep_key_sort(arguments)
         .to_json_string()
         .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>();
-    format!("{name}\u{0}{flat}")
+}
+
+fn deep_key_sort(value: &JsonValue) -> JsonValue {
+    match value {
+        JsonValue::Array(items) => JsonValue::Array(items.iter().map(deep_key_sort).collect()),
+        JsonValue::Object(entries) => {
+            let mut sorted: Vec<(String, JsonValue)> = entries
+                .iter()
+                .map(|(key, val)| (key.clone(), deep_key_sort(val)))
+                .collect();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            JsonValue::Object(sorted)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Tool+arguments identity: deep-key-sorted canonical arguments so
+/// re-serialized / property-reordered variants of the same call count as
+/// repeats. Shared by the failure breaker (`TurnRepeatGuard`) and the advisory
+/// repeat reminder so both agree on what "the same call" means.
+pub fn call_signature(name: &str, arguments: &JsonValue) -> String {
+    format!("{name}\u{0}{}", canonical_arguments(arguments))
 }
 
 /// BUG-138: the generalized breaker's terminal pair — an error result telling
@@ -966,6 +1027,7 @@ fn append_aborted_result(
     step: u64,
     call: &PlannedCall,
     call_seq: u64,
+    signal_est: u64,
 ) {
     let result = ToolExecutionResult::Failure {
         error: starriver_kernel::tools::ToolFailure {
@@ -977,7 +1039,7 @@ fn append_aborted_result(
         )],
         additional_contexts: Vec::new(),
     };
-    append_tool_result(session, turn, step, call, result, call_seq, None);
+    append_tool_result(session, turn, step, call, result, call_seq, None, signal_est);
 }
 
 #[cfg(test)]
@@ -1087,6 +1149,135 @@ mod tests {
         }
     }
 
+    /// WI-205: a tool whose render emits a fixed-size text result, so the
+    /// result's estimated token size is deterministic (independent of the
+    /// argument value's Debug formatting).
+    fn sized_definition(name: &str, size: usize) -> ToolDefinition {
+        ToolDefinition {
+            requires_approval: false,
+            deny_in_readonly: false,
+            name: name.into(),
+            description: "sized".into(),
+            parameters: Value::new(()),
+            output: Value::new(()),
+            render: Arc::new(move |_, _| vec![ContentBlock::Text("x".repeat(size))]),
+            executor: Arc::new(Echo),
+            is_concurrency_safe: None,
+            timeout: None,
+            finalize_content: None,
+        }
+    }
+
+    /// WI-205: run one sized-result call through the real scheduler path
+    /// (execute_tool_calls → commit_ready → append_tool_result) with a given
+    /// in-step pressure-signal threshold, returning the session ledger.
+    async fn run_sized_signal(size: usize, signal_est: u64) -> Session {
+        let ctx = Context::new();
+        let bus = EventBus::new();
+        let tools = starriver_tools::InMemoryToolRuntime::new(bus.clone(), ctx.clone());
+        let _handle = tools.register(sized_definition("sized", size)).unwrap();
+        let session = Session::new(SessionId("s1".into()), bus);
+        let signal = CancellationToken::new();
+        execute_tool_calls(
+            ToolCallStep {
+                tools: &tools,
+                session: &session,
+                agent_id: "a1",
+                turn: 1,
+                step: 1,
+                pressure_signal_est: signal_est,
+            },
+            vec![ContentBlock::ToolCall {
+                id: CallId("c1".into()),
+                name: Some("sized".into()),
+                arguments: JsonValue::Object(Vec::new()),
+            }],
+            &signal,
+            1,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        session
+    }
+
+    /// WI-205: a large tool result landing in-step emits exactly one
+    /// NON-surface `compaction/pressure-signal` ledger event carrying the
+    /// turn/step/callId/toolName/resultEst/seq payload.
+    #[tokio::test]
+    async fn large_tool_result_emits_non_surface_pressure_signal() {
+        let session = run_sized_signal(
+            60_000,
+            starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
+        )
+        .await;
+        let events = session.events();
+        let signals: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "compaction/pressure-signal")
+            .collect();
+        assert_eq!(signals.len(), 1, "one large result → one signal");
+        let sig = signals[0];
+        assert!(sig.surface_op.is_none(), "signal must never enter the surface");
+        assert_eq!(sig.data.as_str_at("callId"), Some("c1"));
+        assert_eq!(sig.data.as_str_at("toolName"), Some("sized"));
+        assert_eq!(sig.data.get("turn").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(sig.data.get("step").and_then(|v| v.as_u64()), Some(1));
+        let est = sig.data.get("resultEst").and_then(|v| v.as_u64()).unwrap();
+        assert!(est >= starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST);
+        let result_seq = events
+            .iter()
+            .find(|e| e.event_type == "tool/result")
+            .unwrap()
+            .seq;
+        assert_eq!(
+            sig.data.get("seq").and_then(|v| v.as_u64()),
+            Some(result_seq),
+            "signal seq must point at the tool/result row it marks"
+        );
+    }
+
+    /// WI-205: a small result below the threshold emits no signal (no noise).
+    #[tokio::test]
+    async fn small_tool_result_emits_no_signal() {
+        let session = run_sized_signal(
+            8,
+            starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
+        )
+        .await;
+        assert!(session
+            .events()
+            .iter()
+            .all(|e| e.event_type != "compaction/pressure-signal"));
+    }
+
+    /// WI-205: the threshold is configurable — a medium result below the
+    /// 10_000 default fires under a custom low line, and stays silent under
+    /// the default.
+    #[tokio::test]
+    async fn configurable_threshold_lowers_signal_line() {
+        let medium = 400;
+        let custom = run_sized_signal(medium, 50).await;
+        assert_eq!(
+            custom
+                .events()
+                .iter()
+                .filter(|e| e.event_type == "compaction/pressure-signal")
+                .count(),
+            1,
+            "custom low threshold must fire on a medium result"
+        );
+        let default = run_sized_signal(
+            medium,
+            starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
+        )
+        .await;
+        assert!(default
+            .events()
+            .iter()
+            .all(|e| e.event_type != "compaction/pressure-signal"));
+    }
+
     #[tokio::test]
     async fn single_tool_call_appends_pair_and_accepts_context() {
         let ctx = Context::new();
@@ -1105,6 +1296,7 @@ mod tests {
                 agent_id: "a1",
                 turn: 1,
                 step: 1,
+                pressure_signal_est: starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
             },
             vec![tool_call("c1")],
             &signal,
@@ -1269,6 +1461,7 @@ mod tests {
                 agent_id: "a1",
                 turn: 1,
                 step: 1,
+                pressure_signal_est: starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
             },
             vec![tool_call("c1")],
             &signal,
@@ -1386,6 +1579,7 @@ mod tests {
                 agent_id: "a1",
                 turn: 1,
                 step: 1,
+                pressure_signal_est: starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
             },
             vec![tool_call("c1")],
             &signal,
@@ -1507,6 +1701,7 @@ mod tests {
                 agent_id: "a1",
                 turn: 1,
                 step: 1,
+                pressure_signal_est: starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
             },
             vec![tool_call("c1"), tool_call("c2")],
             &signal,
@@ -1624,6 +1819,7 @@ mod tests {
                 agent_id: "a1",
                 turn: 1,
                 step: 1,
+                pressure_signal_est: starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
             },
             vec![tool_call("c1")],
             &signal,
@@ -1823,6 +2019,7 @@ mod tests {
                 agent_id: "a1",
                 turn: 1,
                 step: 1,
+                pressure_signal_est: starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
             },
             vec![tool_call("c1"), tool_call("c2")],
             &signal,
@@ -1897,6 +2094,7 @@ mod tests {
                 agent_id: "a1",
                 turn: 1,
                 step: 1,
+                pressure_signal_est: starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
             },
             vec![tool_call("fast"), tool_call("hung")],
             &signal,
@@ -1938,6 +2136,7 @@ mod tests {
                 agent_id: "a1",
                 turn: 1,
                 step: 1,
+                pressure_signal_est: starriver_compaction::DEFAULT_IN_STEP_PRESSURE_SIGNAL_EST,
             },
             vec![tool_call("c1"), tool_call("c2")],
             &signal,

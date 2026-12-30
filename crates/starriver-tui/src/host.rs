@@ -118,6 +118,11 @@ impl HostApi for Host {
             isolation,
             None,
             None,
+            // WI-216: the TUI is terminal-initiated with no client echo to
+            // reconcile — no correlation id.
+            None,
+            // P1: TUI runs are user-initiated, never plugin-branded.
+            None,
         )
     }
     fn approve(&self, session_id: String, allowed: bool, remember: Option<bool>) -> Result<()> {
@@ -345,6 +350,7 @@ pub mod mock {
                 path: path.into(),
                 title,
                 created_at: "2026-08-20".into(),
+                pinned_at: None,
                 session_ids: vec![],
             });
         }
@@ -363,6 +369,7 @@ pub mod mock {
                     .map(|v| starriver_host::types::ModelVariant {
                         id: v.to_string(),
                         name: v.to_string(),
+                        supports_vision: None,
                     })
                     .collect(),
                 default_model: variants.first().map(|s| s.to_string()).unwrap_or_default(),
@@ -374,7 +381,6 @@ pub mod mock {
                 reasoning_effort: None,
                 model_label: None,
                 supports_vision: None,
-                vision_supported: true,
             });
         }
     }
@@ -520,6 +526,7 @@ pub mod mock {
                 path: path.clone(),
                 title,
                 created_at: "2026-08-20".into(),
+                pinned_at: None,
                 session_ids: vec![],
             };
             workspaces.push(w.clone());

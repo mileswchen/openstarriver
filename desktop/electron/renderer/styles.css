@@ -269,6 +269,23 @@ button { font-family: inherit; }
   align-items: center; transition: color 0.12s; border-radius: 4px;
 }
 .sb-ws-icon-btn:hover { color: var(--accent); }
+/* Pin-to-top: the badge beside the name is the always-visible pinned
+   marker; the action button follows the normal hover reveal and wears
+   the accent color while pinned. */
+.sb-ws-pin-badge {
+  display: inline-flex; align-items: center; flex-shrink: 0;
+  color: var(--accent); opacity: 0.85;
+}
+/* Hover/focus swaps the badge for the pin action button (and vice versa),
+   so the pinned row's width budget stays the same as an unpinned row —
+   otherwise badge + pin button together steal ~40px from the name and
+   long workspace titles truncate ("openst…"). */
+.sb-ws-group:hover .sb-ws-pin-badge,
+.sb-ws-group:focus-within .sb-ws-pin-badge { display: none; }
+.sb-ws-pin { display: none; }
+.sb-ws-group:hover .sb-ws-pin,
+.sb-ws-group:focus-within .sb-ws-pin { display: inline-flex; }
+.sb-ws-pin.is-pinned { color: var(--accent); }
 .sb-ws-session .sb-ws-icon-btn,
 .sb-ws-archived-row .sb-ws-icon-btn {
   opacity: 0; transition: opacity 0.12s;
@@ -1160,13 +1177,17 @@ details.step-group[data-live='true'] > summary.step-group-summary {
   font-family: var(--mono); color: var(--accent);
 }
 .turn-file-stats { display: flex; gap: 6px; flex-shrink: 0; font-family: var(--mono); }
-.turn-file-review {
-  flex-shrink: 0; margin: 2px 8px; padding: 2px 10px;
+.turn-file-review, .turn-file-open {
+  flex-shrink: 0; padding: 2px 10px;
   border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
   background: var(--surface); color: var(--text-secondary);
   font-size: 12px; font-family: inherit; cursor: pointer;
 }
-.turn-file-review:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+/* 审查 + 打开 pair: shared gap between them, outer margins keep the 8px
+   card edge the review button carried alone. */
+.turn-file-review { margin: 2px 4px; }
+.turn-file-open { margin: 2px 8px 2px 0; }
+.turn-file-review:hover, .turn-file-open:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
 /* Toolbar-right tools dropdown (terminal / IDE). */
 .tools-btn {
   display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
@@ -1176,6 +1197,10 @@ details.step-group[data-live='true'] > summary.step-group-summary {
 }
 .tools-btn:hover { background: var(--bg-soft); }
 .tools-btn.open { background: var(--bg-soft); border-color: var(--accent); }
+/* Side-panel dock toggle: icon-only, sits at the toolbar's far right. */
+.panel-toggle-btn { padding: 0 7px; color: var(--text-secondary); }
+.panel-toggle-btn:hover { color: var(--text); }
+.panel-toggle-btn.open { color: var(--accent); }
 .tools-btn-caret { font-size: 10px; color: var(--text-muted); }
 .tools-menu {
   position: absolute; right: 0; top: calc(100% + 6px); z-index: 40;
@@ -1198,20 +1223,30 @@ details.step-group[data-live='true'] > summary.step-group-summary {
 .tools-menu-label { display: block; font-size: 14px; font-weight: 600; }
 .tools-menu-sub { display: block; font-size: 12px; color: var(--text-muted); margin-top: 1px; }
 .tools-menu-note { padding: 6px 10px 4px; font-size: 12px; color: var(--text-muted); border-top: 1px solid var(--border); margin-top: 4px; padding-top: 8px; }
-/* Side-panel tabs: Plan | 审查 file, sharing one resizable shell. */
-.plan-panel-tabs { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; overflow: hidden; }
+/* Side-panel tabs: Plan | 审查 fileS, sharing one resizable shell. The strip
+   scrolls horizontally once many diff tabs are open (doc-viewer mode). */
+.plan-panel-tabs { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
 .plan-panel-tab {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 4px 10px; border: 1px solid transparent; border-radius: var(--radius-sm);
   background: none; color: var(--text-secondary); font-size: 13px; font-weight: 600;
   font-family: inherit; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  max-width: 220px;
+  max-width: 220px; flex-shrink: 0;
 }
 .plan-panel-tab:hover { background: var(--bg-soft); color: var(--text); }
 .plan-panel-tab.active {
   background: var(--bg-soft); border-color: var(--border);
   color: var(--text); overflow: hidden; text-overflow: ellipsis;
 }
+/* Doc tab: a div shell (label activates, ✕ closes that document only). */
+.plan-panel-doc-tab { padding: 4px 4px 4px 10px; }
+.plan-panel-doc-tab .plan-panel-tab-label { overflow: hidden; text-overflow: ellipsis; }
+.plan-panel-tab-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 16px; height: 16px; flex-shrink: 0; border-radius: 4px;
+  font-size: 10px; font-weight: 400; color: var(--text-muted); cursor: pointer;
+}
+.plan-panel-tab-close:hover { background: var(--border); color: var(--text); }
 /* Code outputs (XML/JSON) render like markdown code blocks: light bg + lang label. */
 .tool-row-code-wrap { display: flex; align-items: center; gap: 6px; }
 .tool-row-code-wrap .tool-row-code { margin-top: 0; }
@@ -1659,6 +1694,12 @@ details.step-group[data-live='true'] > summary.step-group-summary {
   border: 1px solid var(--border); overflow-x: auto; margin: 10px 0;
   font-size: 14px; line-height: 1.5; position: relative;
 }
+/* Fenced-block copy button (2026-11-10): the wrapper owns positioning so the
+   chip stays pinned at the label row's right end even when the pre scrolls
+   horizontally (absolute inside the scrolling pre would scroll away). */
+.md-pre-wrap { position: relative; margin: 10px 0; }
+.md-pre-wrap pre { margin: 0; }
+.md-pre-wrap .code-copy-slot { background: var(--surface); border-radius: var(--radius-sm); }
 .md-content pre::before {
   content: attr(data-lang); position: absolute; top: 0; left: 0; right: 0;
   padding: 4px 12px; font-size: 12px; color: var(--text-muted); background: var(--surface);
@@ -1838,7 +1879,27 @@ button[data-tip]:hover::after,
   font-size: 14px; padding: 2px 5px; border-radius: 4px; flex-shrink: 0; line-height: 1;
 }
 .plan-panel-fs:hover { color: var(--text); background: var(--bg-soft); }
-.plan-panel-body { flex: 1; overflow: auto; padding: 12px 14px; font-size: 13px; color: var(--text); }
+/* Zoom (doc-viewer mode): --panel-zoom comes from the panel's inline style;
+   the body's base font and the diff view's own base scale with it. */
+.plan-panel-body { flex: 1; overflow: auto; padding: 12px 14px; font-size: calc(13px * var(--panel-zoom, 1)); color: var(--text); }
+.plan-panel-body .diff-view { font-size: calc(14px * var(--panel-zoom, 1)); }
+.plan-panel-body .panel-doc-plain {
+  font-family: var(--mono); font-size: calc(12px * var(--panel-zoom, 1));
+  white-space: pre-wrap; word-break: break-word; margin: 0; color: var(--text);
+}
+.plan-panel-body .panel-doc-empty { color: var(--text-muted); padding: 24px 0; text-align: center; }
+/* Footer zoom control bar (doc-viewer mode): − 100% +, % click resets. */
+.plan-panel-foot {
+  display: flex; align-items: center; justify-content: flex-end; gap: 2px;
+  padding: 4px 10px; border-top: 1px solid var(--border); flex-shrink: 0;
+}
+.panel-zoom-btn, .panel-zoom-level {
+  background: none; border: none; cursor: pointer; color: var(--text-muted);
+  font-family: inherit; border-radius: 4px; padding: 2px 6px; line-height: 1;
+}
+.panel-zoom-btn { font-size: 15px; }
+.panel-zoom-level { font-size: 12px; font-variant-numeric: tabular-nums; min-width: 44px; }
+.panel-zoom-btn:hover, .panel-zoom-level:hover { color: var(--text); background: var(--bg-soft); }
 /* The scrollable ancestor owns the horizontal scrollbar (one bar for the whole
    change, not one per long line) — .diff-view only self-scrolls where its
    container can't (e.g. trajectory rows with overflow:hidden). */
@@ -1868,12 +1929,14 @@ button[data-tip]:hover::after,
 .diff-fullscreen-close:hover { color: var(--text); background: var(--bg-soft); }
 .diff-fullscreen-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 14px; }
 .plan-panel-body h1, .plan-panel-body h2, .plan-panel-body h3 { margin: 10px 0 6px; line-height: 1.35; }
-.plan-panel-body h1 { font-size: 16px; } .plan-panel-body h2 { font-size: 15px; } .plan-panel-body h3 { font-size: 14px; }
+.plan-panel-body h1 { font-size: calc(16px * var(--panel-zoom, 1)); }
+.plan-panel-body h2 { font-size: calc(15px * var(--panel-zoom, 1)); }
+.plan-panel-body h3 { font-size: calc(14px * var(--panel-zoom, 1)); }
 .plan-panel-body ul, .plan-panel-body ol { margin: 4px 0 8px; padding-left: 18px; }
 .plan-panel-body li { margin: 2px 0; line-height: 1.5; }
-.plan-panel-body p { margin: 6px 0; line-height: 1.55; }
+.plan-panel-body p { margin: 6px 0; line-height: 1.55; font-size: calc(13px * var(--panel-zoom, 1)); }
 .plan-panel-body code {
-  font-family: var(--mono, monospace); font-size: 12px; padding: 1px 4px;
+  font-family: var(--mono, monospace); font-size: calc(12px * var(--panel-zoom, 1)); padding: 1px 4px;
   border-radius: 4px; background: var(--surface); border: 1px solid var(--border);
 }
 .plan-panel-body pre {
@@ -1984,6 +2047,7 @@ button[data-tip]:hover::after,
 .plan-review-answer::placeholder { color: var(--text-muted); }
 .plan-review-foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .plan-review-hint { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--text-muted); }
+.plan-review-error { margin-top: 8px; font-size: 13px; color: var(--danger, #d75644); }
 .plan-review-actions { margin-left: auto; display: inline-flex; gap: 8px; }
 .plan-review-ignore {
   height: 30px; padding: 0 16px; border-radius: var(--radius-md); cursor: pointer;
@@ -2535,6 +2599,7 @@ button[data-tip]:hover::after,
 .sb-ws-group.is-active .sb-ws-chevron,
 .sb-ws-group.is-active .sb-ws-folder,
 .sb-ws-group.is-active .sb-ws-icon-btn,
+.sb-ws-group.is-active .sb-ws-pin-badge,
 .sb-ws-group.is-active .coding-group-delete { color: #ffffff; }
 
 /* ─── 侧栏当前会话：浅蓝色高亮（所在态）───
@@ -2548,3 +2613,123 @@ button[data-tip]:hover::after,
 /* ─── 侧栏 footer 图标按钮组：锁形（定时锁）+ 手机（远程配对）紧邻贴右 ─── */
 .sb-footer-icons { display: flex; align-items: stretch; }
 .sb-footer-icon { width: 36px; padding: 12px 0; justify-content: center; border-radius: 0; }
+/* LAN chat 未读徽标（消息图标右上角红点） */
+.sb-footer-icon { position: relative; }
+.sb-footer-badge {
+  position: absolute; top: 3px; right: 2px; min-width: 14px; height: 14px;
+  padding: 0 3px; border-radius: 7px; background: var(--danger); color: #fff;
+  font-size: 9px; line-height: 14px; font-weight: 600; text-align: center;
+  pointer-events: none;
+}
+
+/* ─── LAN chat 消息小程序（侧栏左下角消息图标弹出） ─── */
+.lan-chat-dialog {
+  position: relative; background: var(--surface); border-radius: 10px;
+  width: 720px; max-width: calc(100vw - 48px); height: 480px; max-height: calc(100vh - 64px);
+  box-shadow: var(--shadow-md); display: flex; flex-direction: column; overflow: hidden;
+}
+.lan-chat-header {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 12px 16px; border-bottom: 1px solid var(--border); flex-shrink: 0;
+}
+.lan-chat-title { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+.lan-chat-close { background: none; border: none; font-size: 16px; cursor: pointer; color: var(--text-muted); padding: 2px 4px; }
+.lan-chat-close:hover { color: var(--text); }
+.lan-chat-disabled { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 13px; }
+.lan-chat-body { flex: 1; display: flex; min-height: 0; }
+
+/* 左列：实例列表 */
+.lan-chat-peer-list {
+  width: 200px; flex-shrink: 0; border-right: 1px solid var(--border);
+  background: var(--panel-bg); overflow-y: auto; padding: 8px 6px; display: flex; flex-direction: column; gap: 2px;
+}
+.lan-chat-self {
+  display: flex; flex-direction: column; padding: 6px 8px; margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+.lan-chat-self-label { font-size: 10px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.4px; }
+.lan-chat-self-name { font-size: 12px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lan-chat-empty { padding: 18px 10px; font-size: 12px; color: var(--text-muted); text-align: center; line-height: 1.6; }
+.lan-chat-peer-row {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 7px 8px; border: none; border-radius: 6px; background: none;
+  cursor: pointer; text-align: left; font-family: inherit;
+}
+.lan-chat-peer-row:hover { background: var(--accent-soft); }
+.lan-chat-peer-row.active { background: var(--ws-active); }
+.lan-chat-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
+.lan-chat-dot.online { background: var(--success); }
+.lan-chat-peer-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.lan-chat-peer-name { font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lan-chat-peer-row.active .lan-chat-peer-name { color: #fff; }
+.lan-chat-peer-sub { font-size: 10px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lan-chat-peer-row.active .lan-chat-peer-sub { color: rgba(255, 255, 255, 0.75); }
+.lan-chat-unread {
+  min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
+  background: var(--danger); color: #fff; font-size: 10px; line-height: 16px;
+  font-weight: 600; text-align: center; flex-shrink: 0;
+}
+
+/* 右列：会话 */
+.lan-chat-conversation { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
+.lan-chat-conv-header {
+  display: flex; align-items: baseline; gap: 8px; padding: 10px 14px;
+  border-bottom: 1px solid var(--border); flex-shrink: 0;
+}
+.lan-chat-conv-name { font-size: 13px; font-weight: 600; color: var(--text); }
+.lan-chat-conv-status { font-size: 11px; color: var(--text-muted); }
+.lan-chat-conv-status.online { color: var(--success); }
+.lan-chat-conv-sub { font-size: 10px; color: var(--text-muted); font-family: var(--mono); }
+.lan-chat-messages { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.lan-chat-none { margin: auto; font-size: 12px; color: var(--text-muted); }
+.lan-chat-row { display: flex; flex-direction: column; }
+.lan-chat-row.in { align-items: flex-start; }
+.lan-chat-row.out { align-items: flex-end; }
+.lan-chat-msg {
+  position: relative; max-width: 78%; padding: 7px 10px; border-radius: 10px;
+  font-size: 13px; line-height: 1.5; word-break: break-word; white-space: pre-wrap;
+}
+.lan-chat-msg.in { background: var(--bubble-user); color: var(--text); border-top-left-radius: 3px; }
+.lan-chat-msg.out { background: var(--accent); color: var(--on-accent); border-top-right-radius: 3px; }
+.lan-chat-msg.failed { outline: 1px solid var(--danger); }
+.lan-chat-msg-flag {
+  position: absolute; top: -5px; right: -5px; width: 14px; height: 14px; border-radius: 50%;
+  background: var(--danger); color: #fff; font-size: 10px; line-height: 14px; text-align: center; font-weight: 700;
+}
+.lan-chat-msg-loading { color: inherit; opacity: 0.6; }
+.lan-chat-msg-time { font-size: 9px; color: var(--text-muted); margin-top: 2px; }
+
+/* 输入行 */
+.lan-chat-composer { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--border); flex-shrink: 0; }
+.lan-chat-attach {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; border: none; border-radius: 6px; background: none;
+  color: var(--text-secondary); cursor: pointer; flex-shrink: 0;
+}
+.lan-chat-attach:hover { background: var(--accent-soft); }
+.lan-chat-input {
+  flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--border-strong);
+  border-radius: 8px; font-size: 13px; background: var(--bg-inset); color: var(--text); outline: none;
+}
+.lan-chat-input:focus { border-color: var(--accent); }
+.lan-chat-send {
+  padding: 7px 14px; border: none; border-radius: 8px; background: var(--accent);
+  color: var(--on-accent); font-size: 13px; cursor: pointer; flex-shrink: 0;
+}
+.lan-chat-send:hover:not(:disabled) { background: var(--accent-hover); }
+.lan-chat-send:disabled { opacity: 0.45; cursor: default; }
+.lan-chat-error { padding: 0 12px 8px; font-size: 11px; color: var(--danger); flex-shrink: 0; }
+
+/* 图片放大遮罩 */
+.lan-chat-imgzoom {
+  position: absolute; inset: 0; background: rgba(0, 0, 0, 0.82);
+  display: flex; align-items: center; justify-content: center; cursor: zoom-out; z-index: 10;
+}
+.lan-chat-imgzoom img { max-width: 92%; max-height: 92%; border-radius: 8px; }
+
+/* WI-263: plugin inline widgets (conversation tool rows) + plugin tab keep-alive. */
+.plugin-inline-widget {
+  margin: 6px 0; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  overflow: hidden; background: var(--bg);
+}
+.plugin-keepalive, .plugin-keepalive-active { height: 100%; }

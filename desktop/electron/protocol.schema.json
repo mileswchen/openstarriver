@@ -8,6 +8,9 @@
         "properties": {
           "workspaceId": {
             "type": "string"
+          },
+          "origin": {
+            "type": "string"
           }
         },
         "required": [],
@@ -35,6 +38,26 @@
           },
           "before": {
             "type": "integer"
+          }
+        },
+        "required": [
+          "sessionId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "session:read"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "session.archiveMessages",
+      "params": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
           }
         },
         "required": [
@@ -224,6 +247,12 @@
             "type": "string"
           },
           "permissionPreset": {
+            "type": "string"
+          },
+          "clientRequestId": {
+            "type": "string"
+          },
+          "origin": {
             "type": "string"
           }
         },
@@ -839,6 +868,44 @@
       "streaming": false
     },
     {
+      "name": "session.waitTurn",
+      "params": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sessionId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ended": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ended",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "session:read"
+      ],
+      "streaming": false
+    },
+    {
       "name": "session.timeline",
       "params": {
         "type": "object",
@@ -863,6 +930,26 @@
     },
     {
       "name": "session.trace",
+      "params": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "session:read"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "session.archiveTrace",
       "params": {
         "type": "object",
         "properties": {
@@ -975,6 +1062,26 @@
       "streaming": false
     },
     {
+      "name": "approval.pendingState",
+      "params": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "approval:respond"
+      ],
+      "streaming": false
+    },
+    {
       "name": "plan.reviewDecision",
       "params": {
         "type": "object",
@@ -989,6 +1096,9 @@
             "type": "boolean"
           },
           "feedback": {
+            "type": "string"
+          },
+          "preset": {
             "type": "string"
           }
         },
@@ -1029,6 +1139,116 @@
       "result": {},
       "permissions": [
         "approval:respond"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "lan.state",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "lan:chat"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "lan.messages",
+      "params": {
+        "type": "object",
+        "properties": {
+          "peerId": {
+            "type": "string"
+          },
+          "sinceId": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "peerId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "lan:chat"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "lan.send",
+      "params": {
+        "type": "object",
+        "properties": {
+          "peerId": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "imageBase64": {
+            "type": "string"
+          },
+          "mime": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "peerId",
+          "kind"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "lan:chat"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "lan.attachment",
+      "params": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "lan:chat"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "lan.markRead",
+      "params": {
+        "type": "object",
+        "properties": {
+          "peerId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "peerId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "lan:chat"
       ],
       "streaming": false
     },
@@ -1154,6 +1374,647 @@
       },
       "permissions": [
         "tools:read"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "tools.call",
+      "params": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "arguments": {},
+          "sessionId": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "value": {},
+          "content": {
+            "type": "array",
+            "items": {}
+          },
+          "meta": {},
+          "error": {}
+        },
+        "required": [
+          "ok",
+          "content"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "tool:call"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "pluginTask.run",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "task": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "permissionPreset": {
+            "type": "string"
+          },
+          "agent": {
+            "type": "string"
+          },
+          "agentPreset": {
+            "type": "string"
+          },
+          "clientRequestId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "plugin",
+          "task"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "subscription": {
+            "type": "string"
+          },
+          "queued": {
+            "type": "boolean"
+          },
+          "queuePosition": {
+            "type": "integer"
+          },
+          "queueId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "runId",
+          "queued"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "task:run"
+      ],
+      "streaming": true
+    },
+    {
+      "name": "pluginTask.proxyFetch",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "headers": {},
+          "body": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "type": "integer"
+          },
+          "downloadTo": {
+            "type": "string"
+          },
+          "maxBytes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "plugin",
+          "url"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "plugin:net"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "pluginTask.netPolicy",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "plugin"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "plugin",
+          "enabled"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "plugins:write"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "pluginTask.wait",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "plugin",
+          "runId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ended": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "finalAssistant": {}
+        },
+        "required": [
+          "ended",
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "task:read"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "pluginTask.messages",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "before": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "plugin",
+          "runId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": {}
+          },
+          "total": {
+            "type": "integer"
+          },
+          "hasMore": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "messages",
+          "total",
+          "hasMore"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "task:read"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "pluginTask.cancel",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "plugin",
+          "runId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          },
+          "cancelledQueued": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cancelled",
+          "cancelledQueued"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "task:run"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "pluginTask.approve",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "allowed": {
+            "type": "boolean"
+          },
+          "remember": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "plugin",
+          "runId",
+          "allowed"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "task:run"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "pluginTask.pendingApprovals",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "plugin",
+          "runId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "approvals": {
+            "type": "array",
+            "items": {}
+          }
+        },
+        "required": [
+          "approvals"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "task:read"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "pluginTask.subscribe",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "runId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "plugin",
+          "runId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "subscription": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "active"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "task:read"
+      ],
+      "streaming": true
+    },
+    {
+      "name": "pluginTask.list",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "plugin"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "array",
+        "items": {}
+      },
+      "permissions": [
+        "task:read"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "widgetState.set",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "surface": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "value": {}
+        },
+        "required": [
+          "key",
+          "value"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "bytes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "bytes"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "widget:state"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "widgetState.get",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "surface": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "value": {},
+          "updatedAt": {}
+        },
+        "required": [
+          "value",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "widget:state"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "widgetState.delete",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "surface": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "widget:state"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "widgetState.list",
+      "params": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "surface": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "surface": {
+                  "type": "string"
+                },
+                "sessionId": {
+                  "type": "string"
+                },
+                "bytes": {
+                  "type": "integer"
+                },
+                "updatedAt": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "key",
+                "surface",
+                "sessionId",
+                "bytes",
+                "updatedAt"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "keys"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "widget:state"
       ],
       "streaming": false
     },
@@ -1611,6 +2472,12 @@
         "properties": {
           "source": {
             "type": "string"
+          },
+          "sourceSubdir": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -1642,6 +2509,215 @@
         "type": "array",
         "items": {}
       },
+      "permissions": [
+        "plugins:write"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "plugins.update",
+      "params": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "dryRun": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "plugin": {},
+          "oldSha": {},
+          "newSha": {},
+          "changes": {
+            "type": "array",
+            "items": {}
+          }
+        },
+        "required": [
+          "plugin",
+          "changes"
+        ],
+        "additionalProperties": false
+      },
+      "permissions": [
+        "plugins:write"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "plugins.trust.list",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "array",
+        "items": {}
+      },
+      "permissions": [
+        "plugins:read"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "plugins.trust.add",
+      "params": {
+        "type": "object",
+        "properties": {
+          "publicKey": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "publicKey"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "array",
+        "items": {}
+      },
+      "permissions": [
+        "plugins:write"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "plugins.trust.remove",
+      "params": {
+        "type": "object",
+        "properties": {
+          "publicKey": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "publicKey"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "array",
+        "items": {}
+      },
+      "permissions": [
+        "plugins:write"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "plugins.marketplaceAdd",
+      "params": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "plugins:write"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "plugins.marketplaceRefresh",
+      "params": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "plugins:write"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "plugins.marketplaceList",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "array",
+        "items": {}
+      },
+      "permissions": [
+        "plugins:read"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "plugins.marketplaceRemove",
+      "params": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "result": {
+        "type": "array",
+        "items": {}
+      },
+      "permissions": [
+        "plugins:write"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "plugins.marketplaceInstall",
+      "params": {
+        "type": "object",
+        "properties": {
+          "marketplace": {
+            "type": "string"
+          },
+          "plugin": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "marketplace",
+          "plugin"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
       "permissions": [
         "plugins:write"
       ],
@@ -2836,6 +3912,30 @@
         },
         "required": [
           "workspaceId"
+        ],
+        "additionalProperties": false
+      },
+      "result": {},
+      "permissions": [
+        "workspaces:write"
+      ],
+      "streaming": false
+    },
+    {
+      "name": "workspaces.pin",
+      "params": {
+        "type": "object",
+        "properties": {
+          "workspaceId": {
+            "type": "string"
+          },
+          "pinned": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "pinned"
         ],
         "additionalProperties": false
       },

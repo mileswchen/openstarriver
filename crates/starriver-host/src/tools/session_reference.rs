@@ -146,7 +146,11 @@ fn project_session(
         // byte-cost let CJK excerpts blow BUDGET_CHARS by ~3x).
         let cost = excerpt.chars().count().min(budget);
         budget -= cost;
-        let excerpt: String = if cost < excerpt.chars().count() { excerpt.chars().take(cost).collect() } else { excerpt };
+        let excerpt: String = if cost < excerpt.chars().count() {
+            excerpt.chars().take(cost).collect()
+        } else {
+            excerpt
+        };
         selected.push(excerpt);
     }
     selected.reverse();
@@ -255,7 +259,7 @@ mod tests {
                 "user/message",
                 text_message(
                     MessageRole::User,
-                    MessageSource::User,
+                    MessageSource::user(),
                     "帮我修 sqlite 的锁问题",
                 ),
             ),
@@ -295,7 +299,7 @@ mod tests {
         let events = vec![
             msg_event(
                 "user/message",
-                text_message(MessageRole::User, MessageSource::User, "关于 rust 编译"),
+                text_message(MessageRole::User, MessageSource::user(), "关于 rust 编译"),
             ),
             msg_event(
                 "assistant/message",
@@ -349,7 +353,6 @@ mod tests {
         assert!(schema.parameters.get("required").is_some());
     }
 }
-
 
 // ── BUG-98/100 regressions (round 6) ──
 #[cfg(test)]

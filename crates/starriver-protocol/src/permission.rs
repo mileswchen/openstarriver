@@ -11,6 +11,24 @@ pub const PERM_SESSION_READ: &str = "session:read";
 pub const PERM_SESSION_WRITE: &str = "session:write";
 pub const PERM_APPROVAL_RESPOND: &str = "approval:respond";
 pub const PERM_TOOLS_READ: &str = "tools:read";
+/// Plugin platform P1: direct tool invocation (`tools.call`) — no session, no
+/// turn. Plugin frames hold it only when their manifest declares it; the
+/// approval gate inside the host still refuses approval-required tools.
+pub const PERM_TOOL_CALL: &str = "tool:call";
+/// Plugin platform P2: plugin-task execution primitive (`pluginTask.run` /
+/// `.cancel` / `.approve`). Runs an agent turn in an internal task session
+/// that is invisible to every chat surface; the run handle (`runId`) is the
+/// only access path, ownership-checked against the calling plugin's origin.
+pub const PERM_TASK_RUN: &str = "task:run";
+/// Plugin platform P2: read-side of the plugin-task primitive
+/// (`pluginTask.wait` / `.messages` / `.list`). Decoupled from `session:read`
+/// so a plugin can run tasks without any access to user chats.
+pub const PERM_TASK_READ: &str = "task:read";
+/// WI-252: plugin egress network (`pluginTask.proxyFetch` / `.netPolicy`).
+/// Declared in the plugin manifest's `permissions` to open the bridge for
+/// that frame; the URL-level authority is the separate `net.allow` grant the
+/// host enforces per request. The frame CSP stays `connect-src 'none'`.
+pub const PERM_PLUGIN_NET: &str = "plugin:net";
 pub const PERM_MODELS_READ: &str = "models:read";
 pub const PERM_MODELS_WRITE: &str = "models:write";
 pub const PERM_CREDENTIALS_WRITE: &str = "credentials:write";
@@ -44,6 +62,11 @@ pub const PERM_ATTACHMENTS_WRITE: &str = "attachments:write";
 pub const PERM_UI_CONTRIB: &str = "ui:contrib";
 /// Full shell replacement (elevated permission, not granted by default).
 pub const PERM_SHELL_REPLACE: &str = "shell:replace";
+/// WI-LAN chat: read peers/history, send messages, resolve chat images.
+pub const PERM_LAN_CHAT: &str = "lan:chat";
+/// WI-258: host-managed plugin widget state (read+write unified; a plugin's
+/// own persisted UI state, scoped and quota-limited by the host).
+pub const PERM_WIDGET_STATE: &str = "widget:state";
 
 /// Caller identity and permissions: the main client holds everything;
 /// plugin frames hold a subset per their manifest allowlist.

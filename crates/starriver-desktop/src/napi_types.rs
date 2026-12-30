@@ -74,7 +74,87 @@ pub struct PluginEntry {
     /// flat).
     pub ui: Option<String>,
     pub source_url: String,
+    /// WI-261: resolved git commit (None for local sources / legacy entries).
+    pub resolved_sha: Option<String>,
+    /// WI-272: monorepo subdirectory the plugin lives in (None for whole-repo / local).
+    pub source_subdir: Option<String>,
     pub installed_at: String,
+    /// WI-268: manifest signature status (unsigned/signed-trusted/signed-untrusted).
+    pub signature_status: Option<String>,
+    /// WI-270: local-source content fingerprint (None for git sources).
+    pub content_fingerprint: Option<String>,
+}
+
+/// WI-271: one plugin of a marketplace listing (mirrors plugins.marketplaceList).
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct MarketplacePluginListing {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub version: String,
+    pub sha: Option<String>,
+    /// `subdir` (inside the marketplace repo) | `git` (absolute URL).
+    pub source_kind: String,
+    pub installed: bool,
+    pub installed_sha: Option<String>,
+    /// WI-269: installed but behind the index pin.
+    pub update_available: bool,
+}
+
+/// WI-271: one marketplace as listed (mirrors plugins.marketplaceAdd/List/Refresh/Remove).
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct MarketplaceListing {
+    pub name: String,
+    pub source_url: String,
+    pub resolved_sha: String,
+    pub added_at: String,
+    /// WI-269: epoch secs of the last index refresh.
+    pub last_refresh_at: String,
+    pub description: String,
+    pub missing: bool,
+    pub plugin_count: u32,
+    pub plugins: Vec<MarketplacePluginListing>,
+}
+
+/// WI-271: one trusted plugin signing key (mirrors plugins.trust.*).
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct TrustedKey {
+    pub public_key: String,
+    pub label: Option<String>,
+    pub added_at: String,
+}
+
+/// WI-271: widget-state list-row metadata (no value payload; mirrors widgetState.list).
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct WidgetStateKeyInfo {
+    pub key: String,
+    pub surface: String,
+    pub session_id: String,
+    pub bytes: u32,
+    /// Epoch millis (f64 keeps a plain JS number, not BigInt).
+    pub updated_at: f64,
+}
+
+/// WI-261: one file-level change in a plugins.update summary.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct PluginFileChange {
+    pub path: String,
+    pub kind: String,
+}
+
+/// WI-261: plugins.update outcome (dry-run preview or applied).
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct PluginUpdateOutcome {
+    pub plugin: PluginEntry,
+    pub old_sha: Option<String>,
+    pub new_sha: Option<String>,
+    pub changes: Vec<PluginFileChange>,
 }
 
 #[napi(object)]
@@ -109,6 +189,10 @@ pub struct ModelProvider {
 pub struct ModelVariant {
     pub id: String,
     pub name: String,
+    /// Per-model image-input declaration (per-model declaration): null = undeclared
+    /// (permissive); false = declared text-only, image requests fail loudly
+    /// at request assembly.
+    pub supports_vision: Option<bool>,
 }
 
 /// Global model registry entry
@@ -132,9 +216,9 @@ pub struct ModelEntry {
     pub reasoning_effort: Option<String>,
     /// Custom model ID used as the selector-name prefix; null = use `name`.
     pub model_label: Option<String>,
+    /// Legacy, provider-level declaration (no UI, ignored — capability is
+    /// declared per model variant now).
     pub supports_vision: Option<bool>,
-    /// Resolved vision support (declaration > built-in table > supported).
-    pub vision_supported: bool,
 }
 
 /// Per-model enabled state within an agent binding
@@ -338,6 +422,8 @@ pub struct WorkspaceInfo {
     pub path: String,
     pub title: String,
     pub created_at: String,
+    /// Pin stamp (ms epoch); None = unpinned. List arrives pre-sorted.
+    pub pinned_at: Option<i64>,
     pub session_ids: Vec<String>,
 }
 

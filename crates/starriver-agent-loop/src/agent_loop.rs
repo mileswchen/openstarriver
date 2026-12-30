@@ -127,6 +127,12 @@ pub fn resolve_preset_options(
         turn_tool_call_budget: caller
             .turn_tool_call_budget
             .or(preset.turn_tool_call_budget),
+        repeat_reminder: caller
+            .repeat_reminder
+            .or_else(|| preset.repeat_reminder.clone()),
+        in_step_pressure_signal_est: caller
+            .in_step_pressure_signal_est
+            .or(preset.in_step_pressure_signal_est),
     }
 }
 
@@ -1017,6 +1023,8 @@ mod tests {
                 mcp_status_feed: None,
                 max_parallel_tool_calls: None,
                 turn_tool_call_budget: None,
+                repeat_reminder: None,
+                in_step_pressure_signal_est: None,
             },
         );
         let options = resolve_preset_options(

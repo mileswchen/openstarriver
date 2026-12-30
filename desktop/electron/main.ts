@@ -5,8 +5,20 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as https from 'https';
 import * as http from 'http';
-import { DaemonClient, daemonInvoke, PROTOCOL_VERSION } from './daemon';
+import { DaemonClient, daemonInvoke, PROTOCOL_VERSION, stopDaemonAndCleanup } from './daemon';
 import { acquireSingleInstanceLock } from './single-instance';
+import { fetchProviderModels } from './providerProbe';
+import { EngineGate, engineCsp, proxyEngineRequest, readLocalEngine, resolveEngineTarget } from './engineProxy';
+import { EngineLifecycle } from './engineLifecycle';
+import { classifyOpenTarget } from './openTarget';
+
+// STARRIVER_USER_DATA: isolate a second instance BEFORE the single-instance
+// lock is taken (electron's appData follows the real macOS home, not $HOME,
+// so a HOME-overridden launch still collides with the running app's lock —
+// e2e/repro rigs need their own lock dir, DB and daemon).
+if (process.env.STARRIVER_USER_DATA) {
+  app.setPath('userData', process.env.STARRIVER_USER_DATA);
+}
 
 // Single instance (2026-10-04): without the lock, any second launch — another
 // double-click, or a different copy of the app (dist build / DMG vs the
@@ -21,8 +33,21 @@ let mainWindow: BrowserWindow | null = null;
 let runtime: any = null;
 // FPM P4b: with `STARRIVER_MODE=daemon` (or STARRIVER_DAEMON=1) Electron acts as a
 // launcher + client: spawn/connect starriverd, protocol requests proxied over HTTP+SSE;
-// app exit does not kill the daemon (shared service). Default embedded (in-process NAPI), unchanged.
-const DAEMON_MODE = process.env.STARRIVER_MODE === 'daemon' || process.env.STARRIVER_DAEMON === '1';
+// app exit does not kill the daemon (shared service).
+// BUG-158 mitigation: packaged builds DEFAULT to daemon mode. The embedded NAPI
+// runtime runs protocol.dispatch synchronously on the Electron main thread — long
+// agent operations freeze the window (GNOME "not responding") — and keep all
+// HostRuntime memory inside the Electron process (anon-rss 5.8G → kernel OOM,
+// 2026-10-29). starriverd ships in resources/; `STARRIVER_MODE=embedded` opts back
+// into the in-process mode (debugging the NAPI bridge itself).
+const DAEMON_MODE =
+  process.env.STARRIVER_MODE === 'daemon' ||
+  process.env.STARRIVER_DAEMON === '1' ||
+  (process.env.STARRIVER_MODE !== 'embedded' &&
+    app.isPackaged &&
+    fs.existsSync(
+      path.join(process.resourcesPath, process.platform === 'win32' ? 'starriverd.exe' : 'starriverd'),
+    ));
 let daemon: DaemonClient | null = null;
 // Set when the NAPI module load or AgentRuntime construction fails. Surfaced to
 // the renderer via `runtime:backendHealth` so a dead backend shows an error
@@ -35,6 +60,13 @@ protocol.registerSchemesAsPrivileged([
   {
     scheme: 'starriver-plugin',
     privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false },
+  },
+  // WI-255: local-engine reverse proxy (manifest-declared loopback engines).
+  // `stream: true` is what lets video responses flow chunk-by-chunk and Range
+  // requests seek — verified by the S0 spike on Electron 28.3.3.
+  {
+    scheme: 'starriver-engine',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: false, stream: true },
   },
 ]);
 
@@ -55,13 +87,34 @@ function mimeFor(file: string): string {
 }
 
 const PLUGIN_UI_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+  "default-src 'none'; script-src 'self' starriver-plugin://__host__; style-src 'self' 'unsafe-inline'; " +
   "img-src 'self' data:; font-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
 
 function registerPluginProtocol(): void {
   const pluginRoot = path.join(os.homedir(), '.starriver', 'plugins');
+  // WI-260: the host serves the shared plugin SDK (bridge.js) from a reserved
+  // `__host__` origin so upgrades ship with the host. script-src allowlists this
+  // origin (see PLUGIN_UI_CSP); the asset dir is read-only and traversal-guarded.
+  const sdkRoot = path.join(__dirname, 'plugin-sdk');
   protocol.handle('starriver-plugin', (request) => {
     const url = new URL(request.url);
+    if (url.hostname === '__host__') {
+      const rel = decodeURIComponent(url.pathname);
+      const resolved = path.normalize(path.join(sdkRoot, rel));
+      if (!resolved.startsWith(sdkRoot + path.sep)) {
+        return new Response('forbidden', { status: 403 });
+      }
+      if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+        return new Response('not found', { status: 404 });
+      }
+      return new Response(fs.readFileSync(resolved), {
+        headers: {
+          'Content-Type': mimeFor(resolved),
+          'Content-Security-Policy': PLUGIN_UI_CSP,
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
     // WHATWG URL lowercases the host, but plugin directories keep the
     // manifest's case — on case-sensitive filesystems a case-faithful lookup
     // 404s. Match the directory case-insensitively instead.
@@ -89,10 +142,75 @@ function registerPluginProtocol(): void {
     return new Response(fs.readFileSync(resolved), {
       headers: {
         'Content-Type': mimeFor(resolved),
-        'Content-Security-Policy': PLUGIN_UI_CSP,
+        // WI-255: only plugins that declare ui.localEngine get the engine
+        // scheme opened (connect/img/media); every other plugin's CSP is
+        // byte-identical to PLUGIN_UI_CSP (locked by engineProxy tests).
+        'Content-Security-Policy': engineCsp(PLUGIN_UI_CSP, readLocalEngine(pluginRoot, name)),
         'Cache-Control': 'no-store',
       },
     });
+  });
+}
+
+// WI-255: the engine channel's kill switch is the SAME per-plugin switch that
+// governs proxyFetch (host PluginNetGuard, queried via pluginTask.netPolicy,
+// 5s cache, fail-closed when the host is unreachable). Works in both modes:
+// daemon → invokeRaw; embedded → the NAPI runtime.invoke.
+const engineGate = new EngineGate(async (plugin) => {
+  const request = { id: `engine-gate-${Date.now()}`, method: 'pluginTask.netPolicy', params: { plugin } };
+  let response: any;
+  if (DAEMON_MODE && daemon) {
+    response = await daemon.invokeRaw(request);
+  } else if (runtime?.invoke) {
+    const raw = await runtime.invoke(JSON.stringify(request), () => {});
+    response = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  } else {
+    throw new Error('host not ready');
+  }
+  if (response?.error) throw new Error(response.error.message ?? 'netPolicy query failed');
+  return response?.result?.enabled === true;
+});
+
+// WI-255 S2: engine lifecycle (status / two-phase start / stop) over the same
+// manifest + kill switch as the proxy. Renderer-only IPC: a plugin frame never
+// reaches ipcRenderer — it goes through pluginHost.tsx (permission gate + the
+// startCommand confirm), which is the only caller of these channels.
+const engineLifecycle = new EngineLifecycle(path.join(os.homedir(), '.starriver', 'plugins'), engineGate);
+
+function registerEngineIpc(): void {
+  ipcMain.handle('engine:status', (_e, plugin: string) => engineLifecycle.status(String(plugin ?? '')));
+  ipcMain.handle('engine:startCommand', (_e, plugin: string) => engineLifecycle.startCommand(String(plugin ?? '')));
+  ipcMain.handle('engine:start', async (_e, plugin: string, confirmedCommand: string) =>
+    engineLifecycle.start(String(plugin ?? ''), String(confirmedCommand ?? '')));
+  ipcMain.handle('engine:stop', (_e, plugin: string) => engineLifecycle.stop(String(plugin ?? '')));
+  ipcMain.handle('plugin:openExternal', async (_e, args: { plugin?: string; url?: string; path?: string }) => {
+    const target = classifyOpenTarget(args);
+    if (target.kind === 'invalid') return { ok: false, code: 'INVALID_TARGET', error: target.reason };
+    console.log(`[shell] plugin=${args?.plugin ?? '?'} open ${target.kind}=${target.kind === 'url' ? target.url : target.path}`);
+    if (target.kind === 'url') {
+      await shell.openExternal(target.url);
+      return { ok: true };
+    }
+    const error = await shell.openPath(target.path);
+    return error ? { ok: false, code: 'OPEN_FAILED', error } : { ok: true };
+  });
+}
+
+function registerEngineProtocol(): void {
+  const pluginRoot = path.join(os.homedir(), '.starriver', 'plugins');
+  protocol.handle('starriver-engine', async (request) => {
+    const url = new URL(request.url);
+    const target = resolveEngineTarget(pluginRoot, url.hostname);
+    if (!target.ok) {
+      const status = target.code === 'ENGINE_BAD_NAME' ? 400 : 403;
+      return new Response(target.code, { status });
+    }
+    if (!(await engineGate.allowed(target.name))) {
+      return new Response('ENGINE_DISABLED', { status: 403 });
+    }
+    // Target is ALWAYS 127.0.0.1:<manifest port> — the URL carries only
+    // path/query, so a frame cannot aim the proxy at another host/service.
+    return proxyEngineRequest(request, target.port, (line) => console.log(`[engine] ${line}`));
   });
 }
 
@@ -155,6 +273,8 @@ app.whenReady().then(async () => {
   // windows/backend there (the primary already owns the daemon and the DBs).
   if (!isPrimaryInstance) return;
   registerPluginProtocol();
+  registerEngineProtocol();
+  registerEngineIpc();
 
   // Custom titlebar window controls
   // Directory picker
@@ -165,6 +285,15 @@ app.whenReady().then(async () => {
       title: 'Select project directory',
     });
     return result.canceled ? null : result.filePaths[0] || null;
+  });
+
+  // New-task diagnostics: the renderer appends one JSON line per transition
+  // (open/close/restore/adopt/paint) so a repro can be reconstructed from
+  // <userData>/newtask-diag.log without devtools. No PII beyond session ids.
+  ipcMain.on('runtime:diag', (_e, line: string) => {
+    try {
+      fs.appendFileSync(path.join(app.getPath('userData'), 'newtask-diag.log'), String(line).slice(0, 4000) + '\n');
+    } catch { /* diagnostics must never break the app */ }
   });
 
   // Temp file storage for image attachments
@@ -202,17 +331,21 @@ app.whenReady().then(async () => {
     else mainWindow?.maximize();
   });
 
-  // ── shell:openTerminal / shell:openIDE ──
+  // ── shell:openTerminal / shell:openIDE / shell:openFile ──
   // Renderer-initiated "open the workspace elsewhere" actions: spawn the
-  // user's terminal emulator / IDE on the session's workspace directory.
-  // These run OUTSIDE the agent (user-invoked, main-process spawn) — sandbox
+  // user's terminal emulator / IDE on the session's workspace directory, or
+  // open ONE file in the user's editor (turn file list Open). These run
+  // OUTSIDE the agent (user-invoked, main-process spawn) — sandbox
   // does not apply. A settings-provided command template (`apps.*_command`,
-  // `{dir}` placeholder) wins over the platform default; `{dir}` is
-  // single-quoted before `sh -c` so paths with spaces survive.
+  // `{dir}` placeholder) wins over the platform default; `{dir}` (and
+  // `{file}` for openFile) is single-quoted before `sh -c` so paths with
+  // spaces survive.
   const shellQuote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
-  const runCommandTemplate = (template: string, cwd: string) =>
+  const runCommandTemplate = (template: string, cwd: string, file?: string) =>
     new Promise<void>((resolve, reject) => {
-      const child = spawn('/bin/sh', ['-c', template.replace(/\{dir\}/g, shellQuote(cwd))], {
+      let command = template.replace(/\{dir\}/g, shellQuote(cwd));
+      if (file !== undefined) command = command.replace(/\{file\}/g, shellQuote(file));
+      const child = spawn('/bin/sh', ['-c', command], {
         cwd,
         stdio: 'ignore',
       });
@@ -310,6 +443,23 @@ app.whenReady().then(async () => {
       return { ok: true };
     }
     throw new Error('VS Code CLI (`code`) not found on PATH — configure apps.ide_command in settings.yaml');
+  });
+
+  // Turn file list Open: open ONE file in the user's editor. A settings
+  // `apps.ide_command` template runs with `{file}` (full path) and `{dir}`
+  // (the file's directory) placeholders; the renderer only calls this when
+  // an editor IS configured (no template → it opens the file in the
+  // right-hand panel instead), so the shell.openPath branch below is the
+  // defensive path, not the designed default.
+  ipcMain.handle('shell:openFile', async (_e, args: { path: string; command?: string }) => {
+    const filePath = String(args?.path ?? '');
+    if (!filePath || !fs.existsSync(filePath)) throw new Error(`file not found: ${filePath || '(empty)'}`);
+    if (args?.command) {
+      await runCommandTemplate(args.command, path.dirname(filePath), filePath);
+      return { ok: true };
+    }
+    const error = await shell.openPath(filePath);
+    return error ? { ok: false, error } : { ok: true };
   });
   if (!DAEMON_MODE) {
   try {
@@ -436,92 +586,8 @@ app.whenReady().then(async () => {
   }
 
   // ── Fetch provider models from remote API (pure main-process feature, shared by both modes) ──
-  ipcMain.handle('runtime:fetchProviderModels', async (_e: any, baseUrl: string, apiKey?: string, engine?: 'ollama' | 'lmstudio') => {
-    interface FetchedModel { id: string; name: string; contextLength?: number; }
-    const doRequest = (url: URL): Promise<{ ok: boolean; error?: string; models: FetchedModel[] }> => {
-      return new Promise((resolve) => {
-        try {
-          const mod = url.protocol === 'https:' ? https : http;
-          const headers: Record<string, string> = { 'Accept': 'application/json' };
-          if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
-          const req = mod.get(url, { headers, timeout: 10000 }, (res: any) => {
-            let body = '';
-            res.on('data', (chunk: string) => { body += chunk; });
-            res.on('end', () => {
-              const code = res.statusCode || 0;
-              if (code < 200 || code >= 300) {
-                resolve({ ok: false, error: `HTTP ${code}${body ? ': ' + body.slice(0, 200) : ''}`, models: [] });
-                return;
-              }
-              try {
-                const json = JSON.parse(body);
-                // Ollama /api/tags: { models: [{name: "qwen3-coder:7b", ...}] }
-                if (engine === 'ollama') {
-                  const models: FetchedModel[] = (json.models || [])
-                    .filter((m: any) => m.name)
-                    .map((m: any) => ({ id: m.name, name: m.name }));
-                  resolve({ ok: true, models });
-                  return;
-                }
-                // LM Studio /api/v0/models reports loaded_context_length (the real
-                // runtime limit — e.g. 8192 while the model supports 131072);
-                // OpenAI-compat /v1/models reports context_length|max_context_length.
-                const models: FetchedModel[] = (json.data || [])
-                  .filter((m: any) => m.id)
-                  .map((m: any) => {
-                    const ctx = m.loaded_context_length ?? m.context_length ?? m.max_context_length;
-                    const model: FetchedModel = { id: m.id, name: m.id };
-                    if (typeof ctx === 'number' && ctx > 0) model.contextLength = ctx;
-                    return model;
-                  });
-                resolve({ ok: true, models });
-              } catch (e: any) {
-                resolve({ ok: false, error: 'Invalid JSON response from server', models: [] });
-              }
-            });
-          });
-          req.on('error', (e: any) => {
-            resolve({ ok: false, error: e?.message || String(e), models: [] });
-          });
-          req.on('timeout', () => {
-            req.destroy();
-            resolve({ ok: false, error: 'Request timed out (10s)', models: [] });
-          });
-        } catch (e: any) {
-          resolve({ ok: false, error: e?.message || String(e), models: [] });
-        }
-      });
-    };
-
-    try {
-      const base = baseUrl.replace(/\/$/, '');
-
-      // Ollama exposes its native /api/tags (not OpenAI /v1/models). This
-      // branch is what makes "Fetch models" work for Ollama at all — the
-      // old code only spoke LM Studio / OpenAI-compat endpoints.
-      if (engine === 'ollama') {
-        const tagsUrl = new URL(base + '/api/tags');
-        const res = await doRequest(tagsUrl);
-        if (res.ok && res.models.length > 0) return res;
-        // /api/tags returns { models: [{name, ...}] } — parse it into the
-        // shared FetchedModel shape below; plain text fallback keeps the
-        // error surface identical to the other branches.
-        return res;
-      }
-
-      const v1Url = new URL(base + '/models');
-      // For LM Studio (local OR on LAN), prefer the richer /api/v0/models
-      // endpoint which reports loaded_context_length (the real runtime KV
-      // limit); fall back to OpenAI-compat /v1/models on any failure. No
-      // hostname sniffing — a LAN instance serves the same /api/v0/models.
-      const v0Url = new URL(base.replace(/\/v1$/, '') + '/api/v0/models');
-      const v0 = await doRequest(v0Url);
-      if (v0.ok && v0.models.length > 0) return v0;
-      return await doRequest(v1Url);
-    } catch (e: any) {
-      return { ok: false, error: e?.message || String(e), models: [] };
-    }
-  });
+  ipcMain.handle('runtime:fetchProviderModels', (_e: any, baseUrl: string, apiKey?: string, engine?: 'ollama' | 'lmstudio', apiFormat?: string) =>
+    fetchProviderModels(baseUrl, apiKey, engine, apiFormat));
 
   // Backend health — registered OUTSIDE the try so the renderer can always ask
   // "is the backend alive?" and surface a clear error screen when it isn't.
@@ -551,6 +617,145 @@ app.whenReady().then(async () => {
     error: runtimeError,
   }));
   ipcMain.handle('runtime:quitApp', () => app.quit());
+
+  // ── Daemon lifecycle: explicit stop + in-app uninstall ──
+  // Default: app exit does not kill the daemon (shared service; phone pairing / remote UI stay online).
+  // Explicit user channels: the menu "Stop background service and quit", the quitStopsDaemon setting (quit stops the service),
+  // macOS in-app uninstall (aligned with Docker Desktop's in-app uninstall: stop the service and clear data first,
+  // then guide the user to drag the .app to the Trash after exit — the platform has no drag-to-Trash hook; this is the mainstream approach).
+  const desktopPrefsPath = () => path.join(app.getPath('userData'), 'desktop-prefs.json');
+  const readQuitStopsDaemon = (): boolean => {
+    try {
+      return JSON.parse(fs.readFileSync(desktopPrefsPath(), 'utf8')).quitStopsDaemon === true;
+    } catch {
+      return false;
+    }
+  };
+  ipcMain.handle('prefs:getQuitStopsDaemon', () => readQuitStopsDaemon());
+  ipcMain.handle('prefs:setQuitStopsDaemon', (_e, value: boolean) => {
+    const prefsPath = desktopPrefsPath();
+    let prefs: Record<string, unknown> = {};
+    try {
+      prefs = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
+    } catch {
+      // fresh prefs file
+    }
+    prefs.quitStopsDaemon = value === true;
+    fs.mkdirSync(path.dirname(prefsPath), { recursive: true });
+    fs.writeFileSync(prefsPath, JSON.stringify(prefs, null, 2));
+    return prefs.quitStopsDaemon;
+  });
+
+  let quitting = false;
+  const showBox = (opts: Electron.MessageBoxOptions) =>
+    mainWindow ? dialog.showMessageBox(mainWindow, opts) : dialog.showMessageBox(opts);
+  const surfaceStopHint = async (hint: string | undefined): Promise<void> => {
+    if (!hint) return;
+    await showBox({
+      type: 'warning',
+      title: 'Starriver 后台服务',
+      message: '后台服务未能退出',
+      detail: `可手动执行：${hint}`,
+    });
+  };
+
+  async function quitStoppingDaemon(): Promise<void> {
+    quitting = true;
+    try {
+      const result = await stopDaemonAndCleanup();
+      await surfaceStopHint(result.hint);
+    } catch (error) {
+      console.error('[main] stop-daemon-and-quit failed:', error);
+    } finally {
+      app.quit();
+    }
+  }
+
+  app.on('before-quit', (event) => {
+    // Managed engines die with the app (whole process group) — never orphaned.
+    engineLifecycle.dispose();
+    if (quitting || !readQuitStopsDaemon()) return;
+    quitting = true;
+    event.preventDefault();
+    void stopDaemonAndCleanup()
+      .then((result) => surfaceStopHint(result.hint))
+      .catch((error) => console.error('[main] quit daemon-stop failed:', error))
+      .finally(() => app.quit());
+  });
+
+  async function runInAppUninstall(): Promise<void> {
+    const { response, checkboxChecked } = await showBox({
+      type: 'question',
+      title: '卸载 Starriver',
+      message: '卸载 Starriver？',
+      detail:
+        '将停止后台服务（starriverd）并清理运行时文件，然后退出应用。完成后请手动把 Starriver.app 拖入废纸篓。',
+      checkboxLabel: '同时删除会话数据（~/.starriver，不可恢复）',
+      checkboxChecked: false,
+      buttons: ['取消', '卸载'],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    if (response !== 1) return;
+    const result = await stopDaemonAndCleanup();
+    if (checkboxChecked) {
+      try {
+        fs.rmSync(path.join(os.homedir(), '.starriver'), { recursive: true, force: true });
+      } catch (error) {
+        console.error('[main] uninstall data cleanup failed:', error);
+      }
+    }
+    await showBox({
+      type: result.confirmed ? 'info' : 'warning',
+      title: '卸载 Starriver',
+      message: '卸载完成',
+      detail: result.confirmed
+        ? '后台服务已停止。现在可以将 Starriver.app 拖入废纸篓。'
+        : `后台服务未能退出，可手动执行：${result.hint ?? 'pkill -f starriverd'}。之后再将 Starriver.app 拖入废纸篓。`,
+      buttons: ['好'],
+    });
+    quitting = true;
+    app.quit();
+  }
+
+  function buildAppMenu(): void {
+    const isMac = process.platform === 'darwin';
+    const stopItem: Electron.MenuItemConstructorOptions = {
+      label: '停止后台服务并退出',
+      accelerator: isMac ? 'Cmd+Q' : 'Ctrl+Q',
+      click: () => void quitStoppingDaemon(),
+    };
+    const template: Electron.MenuItemConstructorOptions[] = isMac
+      ? [
+          {
+            label: app.name,
+            submenu: [
+              { role: 'about' },
+              { type: 'separator' },
+              { label: '卸载 Starriver…', click: () => void runInAppUninstall() },
+              { type: 'separator' },
+              { role: 'services' },
+              { type: 'separator' },
+              { role: 'hide' },
+              { role: 'hideOthers' },
+              { role: 'unhide' },
+              { type: 'separator' },
+              stopItem,
+            ],
+          },
+          { role: 'editMenu' },
+          { role: 'viewMenu' },
+          { role: 'windowMenu' },
+        ]
+      : [
+          { label: '文件', submenu: [stopItem] },
+          { role: 'editMenu' },
+          { role: 'viewMenu' },
+          { role: 'windowMenu' },
+        ];
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  }
+  buildAppMenu();
 
   createWindow();
 });

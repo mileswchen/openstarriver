@@ -76,7 +76,32 @@ pub struct PluginEntry {
     /// FPM P3: frontend UI contribution; None for pure-skill plugins.
     pub ui: Option<PluginUiEntry>,
     pub source_url: String,
+    /// WI-261: resolved git commit (None for local sources / pre-WI-261 entries).
+    pub resolved_sha: Option<String>,
+    /// WI-272: subdirectory of the source repo this plugin lives in (None for
+    /// whole-repo / local-directory sources); `update` keeps resolving it.
+    pub source_subdir: Option<String>,
     pub installed_at: String,
+    /// WI-268: manifest signature status (unsigned/signed-trusted/signed-untrusted).
+    pub signature_status: Option<String>,
+    /// WI-270: local-source content fingerprint (None for git sources).
+    pub content_fingerprint: Option<String>,
+}
+
+/// WI-261: one file-level change in a plugins.update summary.
+#[derive(Debug, Clone)]
+pub struct PluginFileChange {
+    pub path: String,
+    pub kind: String,
+}
+
+/// WI-261: plugins.update outcome (dry-run preview or applied).
+#[derive(Debug, Clone)]
+pub struct PluginUpdateOutcome {
+    pub plugin: PluginEntry,
+    pub old_sha: Option<String>,
+    pub new_sha: Option<String>,
+    pub changes: Vec<PluginFileChange>,
 }
 
 /// Plugin UI manifest (mirrors `crate::plugin::PluginUiEntry`, consumed by the protocol/NAPI layer).
@@ -86,12 +111,47 @@ pub struct PluginUiEntry {
     pub tabs: Vec<PluginUiTab>,
     pub permissions: Vec<String>,
     pub theme: Option<String>,
+    pub icon: Option<String>,
+    /// P1: manifest opt-in to spawning new host sessions (bare session.execute).
+    pub background: bool,
+    /// P2: manifest autonomy ceiling for task runs; None → bridge enforces
+    /// `manual` (fail-closed). Delivered to the renderer as `maxPermissionPreset`.
+    pub max_permission_preset: Option<String>,
+    /// WI-252: egress grant domains (raw patterns, install-consent display).
+    pub net: Option<PluginNetEntry>,
+    /// WI-255: loopback engine declaration; None ⇒ no engine channel and the
+    /// frame CSP stays byte-identical to legacy. Delivered as `localEngine`.
+    pub local_engine: Option<LocalEngineEntry>,
+    /// WI-268: optional ed25519 manifest signature.
+    pub signature: Option<crate::plugin_sign::ManifestSignature>,
+}
+
+/// WI-255: loopback engine endpoint surfaced to the shell (install-consent
+/// display / plugin settings readout). The Electron main process reads the
+/// same declaration from the installed manifest to arm the engine proxy.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LocalEngineEntry {
+    pub port: u16,
+    #[serde(rename = "healthPath", skip_serializing_if = "Option::is_none")]
+    pub health_path: Option<String>,
+    #[serde(rename = "startCommand", skip_serializing_if = "Option::is_none")]
+    pub start_command: Option<String>,
+}
+
+/// WI-252: raw `net.allow` patterns surfaced to the shell (install-consent
+/// dialog / plugin settings readout). The host re-validates per request.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginNetEntry {
+    pub allow: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PluginUiTab {
     pub id: String,
     pub title: String,
+    /// Per-language titles from the manifest (`titles`); empty when the manifest
+    /// declares none (sidebar then falls back to dictionary/raw title).
+    pub titles: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +185,10 @@ pub struct ModelProvider {
 pub struct ModelVariant {
     pub id: String,
     pub name: String,
+    /// Per-model image-input declaration (per-model declaration): None = undeclared
+    /// (permissive); Some(false) = declared text-only, image requests fail
+    /// loudly at assembly.
+    pub supports_vision: Option<bool>,
 }
 
 /// Global model registry entry
@@ -147,12 +211,9 @@ pub struct ModelEntry {
     pub reasoning_effort: Option<String>,
     /// Custom model ID used as the selector-name prefix; None = use `name`.
     pub model_label: Option<String>,
-    /// Whether the model supports image input (declared in model settings); None = undeclared.
+    /// Legacy, provider-level declaration (no UI, ignored — capability is
+    /// declared per model variant now).
     pub supports_vision: Option<bool>,
-    /// Resolved vision support (UI declaration > built-in provider table >
-    /// default supported). The composer gate and runtime text-only checks
-    /// consume this, not the raw declaration (WI-152 S1).
-    pub vision_supported: bool,
 }
 
 /// Per-model enabled state within an agent binding
@@ -265,6 +326,9 @@ pub struct WorkspaceInfo {
     pub path: String,
     pub title: String,
     pub created_at: String,
+    /// Pin stamp (ms epoch); None = unpinned. The list arrives pre-sorted:
+    /// pinned first (newest pin on top), then created_at order.
+    pub pinned_at: Option<i64>,
     pub session_ids: Vec<String>,
 }
 
@@ -286,8 +350,9 @@ pub struct SessionInfo {
     /// `None` for sessions created before the stamp existed — the UI falls
     /// back to workspace membership).
     pub agent: Option<String>,
-    /// Session origin marker (`"scheduled"` = scheduled-task run; `None` =
-    /// plain conversation). Drives the sidebar Tasks grouping (WI-152).
+    /// Session origin marker (`"scheduled"` = scheduled-task run, WI-152;
+    /// `"plugin:<name>"` = plugin-spawned background run, plugin platform P1;
+    /// `None` = plain conversation). Drives the sidebar Tasks grouping.
     pub origin: Option<String>,
 }
 
@@ -361,7 +426,7 @@ pub struct MemoryEntry {
     pub body: String,
     /// "compaction" | "extract"
     pub source: String,
- /// Agent whose session produced this memory ("starriver" | "" |...).
+    /// Agent whose session produced this memory ("starriver" | "" |...).
     pub source_agent: String,
     /// project_id, or "_global" for cross-project facts
     pub project: String,
@@ -510,10 +575,24 @@ pub struct SessionTraceEntry {
     /// (first chunk − step start), both from persisted chunk/step timings.
     pub duration_ms: Option<f64>,
     pub ttft_ms: Option<f64>,
+    /// WI-265: tool-owned presentation payload (`meta.ui` widget contract),
+    /// persisted on the tool/result event and surfaced verbatim for replay.
+    /// None → omitted from JSON (old sessions/clients unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }
 
 /// Full chronological trace of a session, reconstructed from persisted content blocks.
 #[derive(Debug, Clone)]
 pub struct SessionTrace {
     pub entries: Vec<SessionTraceEntry>,
+}
+
+/// Complete event-ledger projection for a session (session.archive): every
+/// persisted entry INCLUDING the spans shadowed by context compaction, plus
+/// labeled compaction-checkpoint rows. `compactions` counts the checkpoints.
+#[derive(Debug, Clone)]
+pub struct SessionArchive {
+    pub entries: Vec<SessionTraceEntry>,
+    pub compactions: u32,
 }

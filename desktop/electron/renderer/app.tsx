@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback, useMemo, useContext, createContext, memo } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo, useContext, createContext, memo, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { I18nProvider, useI18n } from './i18n';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
@@ -21,8 +21,8 @@ import {
   DEFAULT_LIGHT,
   type CodeTokenKey,
 } from './contrib/codePalette';
-import { syncPluginTabs } from './contrib/pluginHost';
-import { registerConversationNode, renderToolNode } from './contrib/conversationNodes';
+import { syncPluginTabs, PluginTabKeepAlive, setKeepAliveCap, PLUGIN_KEEPALIVE_CAP } from './contrib/pluginHost';
+import { registerConversationNode, renderToolNode, subscribeConversationNodes, conversationNodesVersion } from './contrib/conversationNodes';
 import { CompactionRow } from './contrib/CompactionRow';
 import {
   DEFAULT_UI_LOCK_SCHEDULE, LOCK_TICK_MS, UI_LOCK_APPLY_EVENT,
@@ -40,6 +40,10 @@ interface Message {
   content: string;
   streaming?: boolean;
   toolName?: string;
+  /** WI-266: uncapped raw tool-call arguments JSON (the 🔧 label truncates at
+   *  2000 chars via toolArgsJson); feeds the conversation-node registry so live
+   *  Chat renders the same detail nodes as trajectory replay. */
+  toolInput?: string;
   durationMsTool?: number;
   seq?: number;
   isSubagent?: boolean;
@@ -606,7 +610,11 @@ const ICON_FOLDER_OPEN = '<svg width="13" height="13" viewBox="0 0 24 24" fill="
 const ICON_GIT_BRANCH = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>';
 /* Sidebar phone button: opens the Remote Access (iPhone pairing) dialog. */
 const ICON_PHONE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>';
-// 界面定时锁（sidebar 左下角入口）— feather "lock"
+// LAN chat entry (feather "message-circle") — sidebar footer, next to lock/phone.
+const ICON_MESSAGE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>';
+// LAN chat composer image picker (feather "image").
+const ICON_MESSAGE_IMAGE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
+// Scheduled UI Lock (sidebar bottom-left entry) — feather "lock"
 const ICON_LOCK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
 /* Thinking-row icon: monochrome stroke brain (Lucide), same style/size as the tool icons. */
 const ICON_SYSTEM = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>';
@@ -780,6 +788,21 @@ export function toolCommandOf(input: unknown): string {
     // Flatten newlines so a multiline bash command stays on one row and
     // ToolRow renders it as a single code block (it unescapes on display).
     return cmd.replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+  } catch { return ''; }
+}
+
+/** 2026-10-26: full-arguments fallback for the live tool card label — tools
+ *  without a known display key (terminal_*, mcp_* …) previously degraded to a
+ *  bare "🔧 name" while the trajectory showed the full payload. Mirrors the
+ *  host's tool_call_arg: serialize the whole input JSON, byte-capped. */
+export function toolArgsJson(input: unknown): string {
+  if (!input) return '';
+  try {
+    const params = typeof input === 'string' ? JSON.parse(input) : input;
+    if (!params || typeof params !== 'object') return '';
+    const json = JSON.stringify(params);
+    const MAX = 2000;
+    return json.length <= MAX ? json : json.slice(0, MAX) + '…';
   } catch { return ''; }
 }
 
@@ -963,10 +986,44 @@ function WorkFoldRow({ group, expanded, onToggle }: {
   );
 }
 
-/** WI-150: one background-terminal row — start clock time + live elapsed
- *  (ticks every second while mounted). */
-function TerminalRow({ term, onKill }: {
-  term: { id: string; status: string; startedAtMs: number; command?: { startedAtMs: number; finishedAtMs?: number; exitCode?: number } | null };
+/** Purpose label for a background terminal: common long-running modes are recognizable at a glance; returns null (no label) when unrecognized. */
+function terminalPurposeLabel(cmd: string | null | undefined, t: (k: string) => string): string | null {
+  if (!cmd) return null;
+  const c = cmd.toLowerCase();
+  if (/(vite|next\s+(dev|start)|webpack|npm\s+run\s+dev|pnpm\s+dev|pnpm\s+run\s+dev|yarn\s+dev|uvicorn|flask|gunicorn|http\.server|http-server|serve\b|jekyll|hugo\s+server)/.test(c)) {
+    return t('coding.terminalPurposeServer');
+  }
+  if (/(watch|tail\s+-f|nodemon|-w\b)/.test(c)) return t('coding.terminalPurposeWatch');
+  if (/(^|\s)(python3?|node|irb|psql|sqlite3?|ipython|deno|bun)\s*$/.test(c)) return t('coding.terminalPurposeRepl');
+  if (/(build|compile|tsc\b|webpack\s+--mode\s+production)/.test(c)) return t('coding.terminalPurposeBuild');
+  return null;
+}
+
+/** 2026-10-26: the terminals popover renders as a table — PTY rows and one-shot
+ *  shell rows share one grid (dot | command | session | started | elapsed |
+ *  status | kill) under a header row, so the meta info aligns into columns
+ *  instead of squeezing into one line. */
+function TerminalsTableHead() {
+  const { t } = useI18n();
+  return (
+    <div className="terminals-grid terminals-head-row">
+      <span />
+      <span>{t('coding.terminalsColCommand')}</span>
+      <span>{t('coding.terminalsColSession')}</span>
+      <span>{t('coding.terminalsColStarted')}</span>
+      <span>{t('coding.terminalsColElapsed')}</span>
+      <span>{t('coding.terminalsColStatus')}</span>
+      <span />
+    </div>
+  );
+}
+
+/** WI-150: one background-terminal row — what it runs (FULL command, wrapped,
+ *  never truncated + purpose label), owning session, start clock time + live
+ *  elapsed (ticks every second while mounted), status chip, kill. */
+function TerminalRow({ term, sessionTitle, onKill }: {
+  term: { id: string; status: string; startedAtMs: number; ownerSessionId?: string | null; workspace?: string | null; command?: { startedAtMs: number; finishedAtMs?: number; exitCode?: number; cmd?: string | null } | null };
+  sessionTitle?: string;
   onKill: () => void;
 }) {
   const { t } = useI18n();
@@ -975,18 +1032,28 @@ function TerminalRow({ term, onKill }: {
     const timer = setInterval(() => setTick(n => n + 1), 1000);
     return () => clearInterval(timer);
   }, []);
-  // 逐字节实时一致（dsh 式标记契约）：命令有精确生命周期——发出即 running，
-  // 结束标记一出现即 done · exit N；无标记信息时回退 host 会话状态。
+  // Byte-for-byte live consistency (marker contract): a command has a precise lifecycle — running as soon as it is issued,
+  // done · exit N as soon as the end marker appears; falls back to host session state when no marker info is available.
   const cmd = term.command;
+  const cmdText = cmd?.cmd ?? null;
   const baseMs = cmd?.startedAtMs ?? term.startedAtMs;
   const startedText = new Date(baseMs).toLocaleTimeString(undefined, { hour12: false });
   const endMs = cmd?.finishedAtMs ?? null;
   const elapsed = fmtDuration(Math.max(0, (endMs ?? Date.now()) - baseMs));
   const done = cmd?.finishedAtMs != null;
-  const statusText = done ? `done · exit ${cmd?.exitCode ?? 0}` : term.status;
-  const statusClass = done ? 'done' : term.status;
+  const failed = done && (cmd?.exitCode ?? 0) !== 0;
+  const statusText = done ? `${t('coding.terminalDone')} · exit ${cmd?.exitCode ?? 0}` : term.status;
+  const statusClass = failed ? 'failed' : done ? 'done' : term.status;
+  const purpose = terminalPurposeLabel(cmdText, t);
+  const tip = [sessionTitle ?? term.ownerSessionId ?? '', cmdText ?? '', term.id].filter(Boolean).join('\n');
   return (
-    <div className="terminal-row" title={term.id}>
+    <div className="terminals-grid terminal-row" title={tip}>
+      <span className={`terminal-dot ${done ? 'off' : 'live'}`} aria-hidden />
+      <span className="terminal-cmd">
+        {cmdText ?? `PTY · ${term.id.slice(0, 8)}`}
+        {purpose && <span className="terminal-purpose">{purpose}</span>}
+      </span>
+      <span className="terminal-session" title={term.ownerSessionId ?? ''}>{sessionTitle ?? ''}</span>
       <span className="terminal-started">{startedText}</span>
       <span className="terminal-elapsed">{elapsed}</span>
       <span className={`terminal-status ${statusClass}`}>{statusText}</span>
@@ -995,9 +1062,11 @@ function TerminalRow({ term, onKill }: {
   );
 }
 
-/** WI-157: one running shell tool call in the terminals popover — command plus
- *  a live elapsed stopwatch (1s tick, same rhythm as TerminalRow). */
+/** WI-157: one running shell tool call in the terminals popover — FULL command
+ *  (wrapped) plus a live elapsed stopwatch (1s tick, same rhythm as
+ *  TerminalRow); shares the terminals grid so both row kinds align. */
 function ShellCmdRow({ entry }: { entry: { cmd: string; startedAt: number } }) {
+  const { t } = useI18n();
   const [, setTick] = useState(0);
   useEffect(() => {
     const timer = setInterval(() => setTick(n => n + 1), 1000);
@@ -1006,25 +1075,68 @@ function ShellCmdRow({ entry }: { entry: { cmd: string; startedAt: number } }) {
   const startedText = new Date(entry.startedAt).toLocaleTimeString(undefined, { hour12: false });
   const elapsed = fmtDuration(Math.max(0, Date.now() - entry.startedAt));
   return (
-    <div className="terminals-shell-cmd" title={entry.cmd}>
-      <span className="terminals-shell-dot" aria-hidden />
-      <span className="terminals-shell-text">{entry.cmd}</span>
-      <span className="terminals-shell-meta">{startedText} · {elapsed}</span>
+    <div className="terminals-grid terminal-row shell-row" title={entry.cmd}>
+      <span className="terminal-dot live" aria-hidden />
+      <span className="terminal-cmd">{entry.cmd}</span>
+      <span className="terminal-session">{t('coding.terminalsShellLabel')}</span>
+      <span className="terminal-started">{startedText}</span>
+      <span className="terminal-elapsed">{elapsed}</span>
+      <span className="terminal-status running">running</span>
+      <span />
     </div>
   );
 }
 
 /* ─── turn-level file change summary ─── */
 
+/** Open on the per-turn file list: launch ONE file in the user's configured
+ *  editor. `apps.ide_command` (settings.yaml, `{file}`/`{dir}` placeholders)
+ *  IS the editor; with none set the right-hand panel is the default editor —
+ *  the fallback reuses the Review open. A configured editor that fails to
+ *  launch surfaces an error toast (no silent panel fallback). Resolves to
+ *  'editor' | 'panel' so tests can assert the branch taken. */
+export async function openFileWithEditor(
+  path: string,
+  text: string,
+  io: {
+    openInPanel: (path: string, text: string) => void;
+    showError: (message: string) => void;
+    label: (key: string) => string;
+  },
+): Promise<'editor' | 'panel'> {
+  let command: string | undefined;
+  try {
+    const s = await Promise.resolve(window.starriver.getSettings?.());
+    command = (s as { apps?: { ide_command?: string | null } })?.apps?.ide_command || undefined;
+  } catch { /* settings unavailable → panel fallback below */ }
+  if (!command) {
+    io.openInPanel(path, text);
+    return 'panel';
+  }
+  try {
+    const fn = window.starriver.openFile;
+    if (!fn) throw new Error('not supported by this build');
+    await fn(path, command);
+    return 'editor';
+  } catch (e) {
+    io.showError(`${io.label('coding.openFailed')}: ${String((e as Error)?.message ?? e)}`);
+    return 'editor';
+  }
+}
+
 /** Per-turn changed-files card. Each row opens the file's diff in the
-    right-hand panel (审查) — the inline `<details>` expansion was replaced by
-    the panel so diffs get the full width and coexist with the Plan tab. */
+    right-hand panel (Review) — the inline `<details>` expansion was replaced by
+    the panel so diffs get the full width and coexist with the Plan tab.
+    Open sits right of Review: launches the file in the configured editor
+    (`openFileWithEditor`; panel fallback when no editor is set). */
 export function TurnFileSummary({
   files,
   onOpen,
+  onOpenExternal,
 }: {
   files: { path: string; add: number; del: number; text: string }[];
   onOpen?: (path: string, text: string) => void;
+  onOpenExternal?: (path: string, text: string) => void;
 }) {
   const { t } = useI18n();
   const add = files.reduce((n, f) => n + f.add, 0);
@@ -1062,6 +1174,15 @@ export function TurnFileSummary({
               {t('coding.turnFileReview')}
             </button>
           )}
+          {onOpenExternal && (
+            <button
+              type="button"
+              className="turn-file-open"
+              onClick={() => onOpenExternal(f.path, f.text)}
+            >
+              {t('coding.turnFileOpen')}
+            </button>
+          )}
         </div>
       ))}
     </div>
@@ -1071,6 +1192,10 @@ export function TurnFileSummary({
 /* ─── toolbar tools menu: open the workspace in a terminal / IDE ─── */
 
 const IDE_ICON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
+
+/** Top-right persistent side-panel toggle icon: a window whose right pane is
+    divided off (WorkBuddy-style dock toggle). */
+const PANEL_TOGGLE_ICON = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="14.5" y1="4" x2="14.5" y2="20"/></svg>';
 
 /** Toolbar-right dropdown (approved wireframe 2026-09-13): open the session's
     workspace directory in the user's terminal or IDE. Both actions spawn
@@ -1183,9 +1308,12 @@ export function ToolsMenu({ cwd, onError }: { cwd: string | null; onError: (mess
  *  The pick persists in localStorage. */
 export function TrajectoryView({ sessionId }: { sessionId: string }) {
   const { t } = useI18n();
-  const [entries, setEntries] = useState<TraceEntry[] | null>(null);
   const [mode, setMode] = useState<'list' | 'ledger'>(() =>
     localStorage.getItem('starriver.trajMode') === 'ledger' ? 'ledger' : 'list');
+  // Single history source — session.archive, the complete-ledger projection:
+  // compaction-shadowed spans stay visible, each fold site marked by a
+  // labeled compaction checkpoint. (There is no separate folded view.)
+  const [archive, setArchive] = useState<{ entries: TraceEntry[]; compactions: number } | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const switchMode = (m: 'list' | 'ledger') => {
     setMode(m);
@@ -1193,14 +1321,14 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
     localStorage.setItem('starriver.trajMode', m);
   };
   useEffect(() => {
-    setEntries(null);
-    if (!sessionId) { setEntries([]); return; }
+    setArchive(null);
+    if (!sessionId) { setArchive({ entries: [], compactions: 0 }); return; }
     // Guard against stale responses: a slow session-A fetch resolving after
     // session-B's would render A's ledger under B's id.
     let stale = false;
-    window.starriver.getSessionTrace(sessionId)
-      .then((r) => { if (!stale) setEntries(r?.entries ?? []); })
-      .catch(() => { if (!stale) setEntries([]); });
+    window.starriver.getSessionArchive?.(sessionId)
+      .then((r) => { if (!stale) setArchive({ entries: r?.entries ?? [], compactions: r?.compactions ?? 0 }); })
+      .catch(() => { if (!stale) setArchive({ entries: [], compactions: 0 }); });
     // Positional keys (`e3`, `turn-1`) are meaningless across sessions —
     // reset the open/collapsed/selection state or session B inherits A's.
     setExpanded(new Set());
@@ -1210,45 +1338,7 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
     return () => { stale = true; };
   }, [sessionId]);
 
-  type TrajRow = TraceEntry & { key: string; kind: TraceEntry['kind']; merged?: boolean };
-  const turns = useMemo(() => {
-    const turns: { key: string; rows: TrajRow[]; hasUser: boolean }[] = [];
-    let n = 0;
-    let cur: { key: string; rows: TrajRow[] } | null = null;
-    const list = entries ?? [];
-    const carry = (e: TraceEntry, idx: number): TrajRow => ({ ...e, key: `e${idx}` });
-    for (let i = 0; i < list.length; i++) {
-      const e = list[i];
-      if (e.kind === 'user') {
-        cur = { key: `turn-${n++}`, rows: [], hasUser: true };
-        turns.push(cur);
-      } else if (!cur) {
-        // Preamble group (SYSTEM/CONTEXT before the first user message):
-        // carries no Turn label — it is session preface, not a turn.
-        cur = { key: `preamble`, rows: [], hasUser: false };
-        turns.push(cur);
-      }
-      if (e.kind === 'tool_use') {
-        const next = list[i + 1];
-        const merged = next && next.kind === 'tool_result';
-        const mergedOk = merged ? next.toolOk : null;
-        const mergedOut = merged ? next.toolOutput : null;
-        cur.rows.push({
-          ...carry(e), key: `e${i}`, kind: 'tool', merged,
-          toolName: e.toolName || 'tool',
-          toolInput: e.toolInput,
-          toolOutput: mergedOut != null ? mergedOut : e.toolOutput ?? null,
-          toolOk: merged ? mergedOk : e.toolOk ?? null,
-        });
-        if (merged) i++;
-      } else if (e.kind === 'tool_result') {
-        cur.rows.push({ ...carry(e, i), kind: 'tool', toolName: 'tool' });
-      } else {
-        cur.rows.push({ ...carry(e, i) });
-      }
-    }
-    return turns;
-  }, [entries]);
+  const turns = useMemo(() => groupTrajTurns(archive?.entries ?? []), [archive]);
 
  // ── Ledger-mode instrumentation state (toolbar parity) ──
   const [collapsedTurns, setCollapsedTurns] = useState<Set<string>>(new Set());
@@ -1276,17 +1366,18 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
   const fmtTime = (ms: number | null | undefined) =>
     ms == null ? '—' : new Date(ms).toLocaleTimeString(undefined, { hour12: false });
 
-  if (entries === null) {
+  if (archive === null) {
     return <div className="traj-empty">{t('coding.trajLoading')}</div>;
   }
-  if (entries.length === 0) {
+  if (archive.entries.length === 0) {
     return <div className="traj-empty">{t('coding.trajEmpty')}</div>;
   }
 
   const kindLabel = (k: TrajRow['kind']) =>
     k === 'user' ? t('coding.trajUser') : k === 'assistant' ? t('coding.trajAssistant')
     : k === 'thinking' ? t('coding.trajThinking') : k === 'system' ? t('coding.trajSystem')
-    : k === 'context' ? t('coding.trajContext') : t('coding.trajTool');
+    : k === 'context' ? t('coding.trajContext') : k === 'compaction' ? t('coding.trajCompaction')
+    : t('coding.trajTool');
   const kindIcon = (k: TrajRow['kind'], name?: string, hint?: string) => {
     if (k === 'system') return ICON_SYSTEM;
     if (k === 'context') return ICON_CONTEXT;
@@ -1307,7 +1398,6 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
       <button type="button" className={mode === 'ledger' ? 'active' : ''} aria-pressed={mode === 'ledger'} onClick={() => switchMode('ledger')}>{t('coding.trajModeLedger')}</button>
     </div>
   );
-
   if (mode === 'ledger') {
  // Assistant rows followed by same-group tool rows get a
     // "… N tool calls · names" fold summary (the Calls toggle flips them).
@@ -1414,7 +1504,7 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
           {q && (
             <div className="traj-ledger-hits">{t('coding.trajSearchHits', { n: totalRows })}</div>
           )}
-          {/* DSH timeline minimap: three lanes (Input / Model / Tools), one
+          {/* Timeline minimap: three lanes (Input / Model / Tools), one
               bar per row, equal-width sequence positions; click scrolls. */}
           <div className="traj-timeline" aria-hidden="true">
             <div className="traj-timeline-labels">
@@ -1499,7 +1589,7 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
                             )}
                           </span>
                         </div>
-                        {/* DSH collapsed-calls summary row under the assistant */}
+                        {/* Collapsed-calls summary row under the assistant */}
                         {row.kind === 'assistant' && groupCollapsed && (
                           <div className="traj-ledger-fold" role="row"
                             onClick={() => setCollapsedCalls((prev) => {
@@ -1545,7 +1635,7 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
     <div className="traj-view">
       <div className="traj-list-toolbar">{modeSwitch}</div>
       {(() => {
-        const todo = latestTodoFromTexts(entries.map((e) => e.toolOutput ?? (e.kind === 'tool_result' ? e.text : null)));
+        const todo = latestTodoFromTexts(archive.entries.map((e) => e.toolOutput ?? (e.kind === 'tool_result' ? e.text : null)));
         return todo ? <TodoCard todo={todo} /> : null;
       })()}
       {turns.map((turn, ti) => {
@@ -1586,6 +1676,9 @@ export function TrajectoryView({ sessionId }: { sessionId: string }) {
                       input: row.toolInput,
                       output: row.toolOutput,
                       ok: row.toolOk,
+                      meta: row.meta,
+                      sessionId,
+                      surface: 'replay',
                     });
                     return node ?? (
                       <>
@@ -1748,7 +1841,11 @@ registerConversationNode({
   owner: 'builtin',
   id: 'todo_write-card',
   toolName: 'todo_write',
-  render: ({ output }) => {
+  // WI-266: live Chat already surfaces the latest todo state in the session-global
+  // todo widget; rendering the per-row card too would duplicate it (and break
+  // single-match queries). The card is the trajectory-replay surface only.
+  render: ({ output, surface }) => {
+    if (surface === 'live') return null;
     const todo = parseTodoState(output);
     return todo ? <TodoCard todo={todo} /> : null;
   },
@@ -2016,7 +2113,7 @@ export function ToolRow({
   /** WI-86: wall time (ms) recorded from toolCall → toolResult. */
   durationMs?: number;
   /** Diff-bearing results (edit/write/patch): open the file diff in the
-      right-hand panel (审查). */
+      right-hand panel (Review). */
   onOpenDiff?: (path: string, text: string) => void;
 }) {
   const { t } = useI18n();
@@ -2161,7 +2258,7 @@ export function ToolRow({
   const summaryFull = (cmdText || label || whole).replace(/\s+/g, ' ').trim();
   const finalOk = ok ?? (result !== undefined ? null : (labelOk ?? bodyOk));
   const resultText = result !== undefined ? result : body;
-  // 文件内容型工具(read/write/edit/patch)的结果体按路径扩展名高亮(2026-10-04 方案补充)。
+  // Highlight the result body of file-content tools (read/write/edit/patch) by path extension (2026-10-04 design addition).
   const resultHtml = isDiffContent(resultText) ? null : highlightCodeHtml(resultText, fileResultLang(tname, cmdText));
   const hasResult = result !== undefined || bodyOk !== null || body.length > 0 ||
     labelOk !== null || streaming;
@@ -2363,14 +2460,15 @@ export function MiniSelect(props: React.SelectHTMLAttributes<HTMLSelectElement>)
 /* Plan review card — three-step takeover at the composer's bottom edge
    (design approved 2026-09-13, bottom-card form, Manual default):
    step "review": plan summary (markdown, scroll-capped; the full plan lives in
-     the right-hand Plan panel), a feedback line, 继续规划 / 批准计划. Enter
+     the right-hand Plan panel), a feedback line, Continue planning / Approve plan. Enter
      with text keeps planning with that feedback; empty Enter opens step 2.
    step "mode": the four permission presets — same vocabulary as the composer's
-     permission dropdown — with Manual preselected. 开始实施 hands the preset
-     to onApplyPreset; the host writes it BEFORE the plan decision. Full
-     access routes through step "risk" first.
+     permission dropdown — with the session's folded preset preselected.
+     Start implementing sends the preset as part of the approval decision itself
+     (plan.reviewDecision `preset` param); the host applies it atomically.
+     Full access routes through step "risk" first.
    step "risk": the existing risk-confirmation copy + acknowledge checkbox
-     gating 开启并实施 (danger preset cannot be enabled blind). */
+     gating Enable and implement (danger preset cannot be enabled blind). */
 const PLAN_REVIEW_MODES: { value: string; labelKey: string; descKey: string; danger?: boolean }[] = [
   { value: 'manual', labelKey: 'common.permissionManual', descKey: 'coding.planReviewModeDescManual' },
   { value: 'accept-edits', labelKey: 'common.permissionAcceptEdits', descKey: 'coding.planReviewModeDescAcceptEdits' },
@@ -2472,17 +2570,19 @@ export function PlanChecklist({ source }: { source: string }) {
   return <>{out}</>;
 }
 
-export function PlanReviewCard({ plan, currentPreset, onApplyPreset, onDecide }: {
+export function PlanReviewCard({ plan, currentPreset, onApprove, onDecide }: {
   plan: string;
   /** The session's folded permission preset — preselected on the mode step so
    *  re-approving a plan never silently downgrades the session (2026-10-14:
-   *  the card hardcoded `manual`, the user clicked through to 标准, and the
+   *  the card hardcoded `manual`, the user clicked through to Standard, and the
    *  write downgraded a danger-full-access session to workspace-write, which
    *  then refused out-of-workspace edits mid-task). */
   currentPreset?: string;
-  /** Approve + apply the chosen permission preset; the host writes the
-      preset first and only then sends the approval decision. */
-  onApplyPreset: (preset: string) => void;
+  /** Approve + apply: the preset rides the decision itself (plan.reviewDecision
+      `preset` param) and the host applies it atomically with the approval.
+      The promise rejects on failure; the card stays up with the error so a
+      failed approval can never silently run under the wrong mode. */
+  onApprove: (preset: string) => Promise<void>;
   /** Keep planning, optionally with typed feedback. */
   onDecide: (feedback?: string) => void;
 }) {
@@ -2495,6 +2595,13 @@ export function PlanReviewCard({ plan, currentPreset, onApplyPreset, onDecide }:
   );
   const [draft, setDraft] = useState('');
   const [riskChecked, setRiskChecked] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = (preset: string) => {
+    setError(null);
+    Promise.resolve(onApprove(preset)).catch((e) =>
+      setError(String(e?.message ?? e)),
+    );
+  };
 
   if (step === 'review') {
     const text = draft.trim();
@@ -2584,12 +2691,13 @@ export function PlanReviewCard({ plan, currentPreset, onApplyPreset, onDecide }:
             <button
               type="button"
               className="plan-review-submit"
-              onClick={() => (mode === 'danger-full-access' ? setStep('risk') : onApplyPreset(mode))}
+              onClick={() => (mode === 'danger-full-access' ? setStep('risk') : submit(mode))}
             >
               {t('coding.planReviewStart')}
             </button>
           </span>
         </div>
+        {error && <div className="plan-review-error" role="alert">{error}</div>}
       </div>
     );
   }
@@ -2622,12 +2730,13 @@ export function PlanReviewCard({ plan, currentPreset, onApplyPreset, onDecide }:
             className="plan-review-submit danger"
             disabled={!riskChecked}
             onClick={() => {
-              if (riskChecked) onApplyPreset('danger-full-access');
+              if (riskChecked) submit('danger-full-access');
             }}
           >
             {t('coding.planReviewEnableStart')}
           </button>
         </span>
+        {error && <div className="plan-review-error" role="alert">{error}</div>}
       </div>
     </div>
   );
@@ -2677,13 +2786,17 @@ function QuestionCard({ question, onAnswer }: {
   );
 }
 
-/** WI-152 S2: resolved image-accept for one active route key — the active
- *  provider's `visionSupported` decides; unknown providers stay permissive
- *  (the backend strips images for truly text-only routes). */
+/** WI-152 v3 (per-model declaration): image-accept for one active route key — the
+ *  active MODEL's per-variant declaration decides; undeclared or unknown
+ *  routes stay permissive (a wrong "supports" claim surfaces the provider's
+ *  own error, per the claim-not-check philosophy). */
 export function imagesAcceptedForRoute(models: ModelEntry[], activeModelKey: string): boolean {
-  const providerId = activeModelKey.split('/')[0] || '';
+  const slash = activeModelKey.indexOf('/');
+  const providerId = slash >= 0 ? activeModelKey.slice(0, slash) : activeModelKey;
+  const modelId = slash >= 0 ? activeModelKey.slice(slash + 1) : '';
   const provider = models.find(m => m.id === providerId);
-  return provider ? provider.visionSupported !== false : true;
+  const variant = provider?.models?.find(v => v.id === modelId);
+  return variant ? variant.supportsVision !== false : true;
 }
 
 export function Composer(props: {
@@ -3159,7 +3272,7 @@ export function Composer(props: {
  *   drop its own stale run state (2026-10-12 09:02 host log: the turn had
  *   ended long before, the composer still showed Stop, and both Stop clicks
  *   hit "no live agent"; resetting only `stopping` left the button wedged
- *   on Stop until 新建 task reset the whole view).
+ *   on Stop until New Task reset the whole view).
  * - onTerminal must be called on TaskCompleted / TaskFailed / TaskCancelled;
  *   it also stops the retry loop.
  * - Hard watchdog (20s): if no terminal confirmation arrived, reset
@@ -3264,7 +3377,7 @@ export function useTaskStop(
   }, [stopping, sendCancel]);
 
   // Session switch / remount: drop the previous session's stop state instead
-  // of letting 停止中/stopping leak into the newly opened one.
+  // of letting Stopping/stopping leak into the newly opened one.
   const reset = useCallback(() => {
     cancelSentRef.current = false;
     setStopping(false);
@@ -3339,6 +3452,17 @@ function mdUrlTransform(url: string): string {
   return defaultUrlTransform(url);
 }
 
+/** Flatten a React element tree back to its raw text. rehype-highlight splits
+ *  fenced code into token spans — the copy button needs the exact code, so
+ *  walk strings/numbers/elements recursively (textContent-equivalent). */
+function reactNodeText(node: unknown): string {
+  if (node == null || typeof node === 'boolean') return '';
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(reactNodeText).join('');
+  const el = node as { props?: { children?: unknown } };
+  return el?.props ? reactNodeText(el.props.children) : '';
+}
+
 function MarkdownContent({ source }: { source: string }) {
   return (
     <div className="md-content">
@@ -3353,7 +3477,16 @@ function MarkdownContent({ source }: { source: string }) {
             const el = React.Children.toArray(children)[0] as any;
             const cls: string | undefined = el?.props?.className;
             const lang = /language-([\w+-]+)/.exec(cls || '')?.[1];
-            return <pre data-lang={lang || 'code'}>{children}</pre>;
+            // Fenced-block copy (2026-11-10): like the tool-row blocks
+            // (WI-151), pin a CopyChip at the language-label row's right end.
+            // The wrapper owns positioning so the chip stays at the visible
+            // corner even when wide code scrolls the pre horizontally.
+            return (
+              <div className="md-pre-wrap">
+                <pre data-lang={lang || 'code'}>{children}</pre>
+                <span className="code-copy-slot"><CopyChip text={reactNodeText(el?.props?.children)} /></span>
+              </div>
+            );
           },
           // External links open in a new tab.
           a({ node: _node, ...rest }) {
@@ -3472,11 +3605,61 @@ interface PluginEntry {
    *  for the legacy market view. */
   sourceUrl?: string;
   installedAt?: string;
+  /** WI-261: resolved git commit (null for local sources / legacy entries). */
+  resolvedSha?: string | null;
+  /** WI-268: manifest signature status (unsigned / signed-trusted / signed-untrusted). */
+  signatureStatus?: 'unsigned' | 'signed-trusted' | 'signed-untrusted' | null;
   ui?: {
     tabs?: { id: string; title: string }[];
     permissions?: string[];
     theme?: string | null;
+    /** WI-252: raw net.allow patterns — install-consent/display only; the
+     *  host re-validates every proxied request against this grant. */
+    net?: { allow?: string[] } | null;
   } | null;
+}
+
+/** WI-264: one plugin as listed by a marketplace (wire: plugins.marketplaceList). */
+export interface MarketplacePluginListing {
+  name: string;
+  description: string;
+  /** `./subdir` inside the marketplace repo, or an absolute git URL. */
+  source: string;
+  version?: string;
+  sha?: string | null;
+  sourceKind: 'subdir' | 'git';
+  installed: boolean;
+  installedSha?: string | null;
+  /** WI-269: installed but behind the index pin → an update is available. */
+  updateAvailable?: boolean;
+}
+
+/** WI-264: one added marketplace (git repo with marketplace.json). */
+export interface MarketplaceListing {
+  name: string;
+  sourceUrl: string;
+  resolvedSha: string;
+  addedAt?: string;
+  /** WI-269: epoch secs of the last index refresh (TTL baseline). */
+  lastRefreshAt?: string;
+  description: string;
+  /** Cached clone is gone — add the source again to refresh. */
+  missing?: boolean;
+  pluginCount: number;
+  plugins: MarketplacePluginListing[];
+}
+
+/** WI-255 S2: local-engine lifecycle state (main-process `engine:status`). */
+export interface PluginEngineStatus {
+  declared: boolean;
+  running: boolean;
+  managed: boolean;
+  pid?: number;
+  startedAt?: string;
+  port?: number;
+  healthPath?: string;
+  startCommand?: string;
+  healthStatus?: number;
 }
 
 interface ModelProvider {
@@ -3527,6 +3710,11 @@ interface ModelVariant {
   name: string;
   /** Real context window reported by the provider (/v1/models context_length), if any. */
   contextLength?: number;
+  /** Per-model image-input declaration (per-model declaration): false = declared
+   *  text-only (image requests fail loudly at request assembly);
+   *  undefined/null = undeclared → permissive, the provider's own error is
+   *  the arbiter. */
+  supportsVision?: boolean | null;
 }
 
 interface ModelEntry {
@@ -3550,11 +3738,9 @@ interface ModelEntry {
   reasoningEffort?: string;
   /** Custom model ID used as the prefix of selector names; blank = provider name. */
   modelLabel?: string;
-  /** Legacy stored declaration (no UI, ignored — WI-152 v2 resolves capability automatically). */
+  /** Legacy provider-level declaration (no UI, ignored — capability is
+   *  declared per model variant now). */
   supportsVision?: boolean;
-  /** Resolved vision support (built-in provider table > supported; automatic).
-   *  The composer image gate consumes this (WI-152 S1). */
-  visionSupported?: boolean;
 }
 
 interface BoundModelInfo {
@@ -3573,7 +3759,7 @@ interface AgentModelBinding {
 
 /** One session.trace event (mirrors host types::SessionTraceEntry). */
 interface TraceEntry {
-  kind: 'user' | 'assistant' | 'thinking' | 'tool_use' | 'tool_result' | 'system' | 'context';
+  kind: 'user' | 'assistant' | 'thinking' | 'tool_use' | 'tool_result' | 'system' | 'context' | 'compaction';
   text: string;
   toolName?: string | null;
   toolInput?: string | null;
@@ -3589,6 +3775,60 @@ interface TraceEntry {
   model?: string | null;
   durationMs?: number | null;
   ttftMs?: number | null;
+  /** WI-263: tool presentation meta (forward-compatible — the host trace does not
+   *  persist meta yet; plugin-declared widget nodes replay from toolInput alone). */
+  meta?: unknown;
+}
+
+/** WI-265: one trajectory row (a trace entry + positional key; merged tool rows
+ *  carry the result side's output/ok/meta). Exported for the grouping tests. */
+export type TrajRow = TraceEntry & { key: string; kind: TraceEntry['kind']; merged?: boolean };
+export type TrajTurn = { key: string; rows: TrajRow[]; hasUser: boolean };
+
+/** Group archive entries into turns: each user entry opens a turn; a tool_use
+ *  immediately followed by its tool_result folds into ONE merged row carrying
+ *  the result's output/ok and (WI-265) its presentation meta, so replay renders
+ *  `meta.ui` widgets exactly like the live path. Pure — unit-tested directly. */
+export function groupTrajTurns(list: TraceEntry[]): TrajTurn[] {
+  const turns: TrajTurn[] = [];
+  let n = 0;
+  let cur: TrajTurn | null = null;
+  const carry = (e: TraceEntry, idx: number): TrajRow => ({ ...e, key: `e${idx}` });
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (e.kind === 'user') {
+      cur = { key: `turn-${n++}`, rows: [], hasUser: true };
+      turns.push(cur);
+    } else if (!cur) {
+      // Preamble group (SYSTEM/CONTEXT before the first user message):
+      // carries no Turn label — it is session preface, not a turn.
+      cur = { key: `preamble`, rows: [], hasUser: false };
+      turns.push(cur);
+    }
+    if (e.kind === 'tool_use') {
+      const next = list[i + 1];
+      const merged = next && next.kind === 'tool_result';
+      const mergedOk = merged ? next.toolOk : null;
+      const mergedOut = merged ? next.toolOutput : null;
+      cur.rows.push({
+        ...carry(e), key: `e${i}`, kind: 'tool', merged,
+        toolName: e.toolName || 'tool',
+        toolInput: e.toolInput,
+        toolOutput: mergedOut != null ? mergedOut : e.toolOutput ?? null,
+        toolOk: merged ? mergedOk : e.toolOk ?? null,
+        // WI-265: presentation meta lives on the tool_result entry — carry it
+        // onto the merged row so replay renders meta.ui widgets like live.
+        meta: merged ? (next.meta ?? e.meta) : e.meta,
+      });
+      if (merged) i++;
+    } else if (e.kind === 'tool_result') {
+      cur.rows.push({ ...carry(e, i), kind: 'tool', toolName: 'tool' });
+    } else {
+      cur.rows.push({ ...carry(e, i) });
+    }
+  }
+  
+  return turns;
 }
 
 interface WorktreeStatus {
@@ -3605,6 +3845,9 @@ interface WorkspaceInfo {
   path: string;
   title: string;
   createdAt: string;
+  /** Pin stamp (ms epoch); null/undefined = unpinned. The backend returns
+   *  the list pre-sorted: pinned first (newest pin on top). */
+  pinnedAt?: number | null;
   sessionIds: string[];
 }
 
@@ -3620,7 +3863,8 @@ interface SessionInfo {
   /** Agent the session started with (write-once stamp; undefined = legacy
    *  row — the UI falls back to workspace membership). */
   agent?: string;
-  /** Session origin marker ("scheduled" = scheduled-task run; WI-152). */
+  /** Session origin marker ("scheduled" = scheduled-task run, WI-152;
+   *  "plugin:<name>" = plugin-spawned background run, plugin platform P1). */
   origin?: string;
 }
 
@@ -3765,14 +4009,25 @@ type StartHttpServerFn = () => Promise<string>;
 type HttpServerInfoFn = () => Promise<string | null>;
 type GetPermissionFn = (sessionId: string) => Promise<{ sandbox: string | null; approval: string | null; preset: string | null }>;
 interface StarriverBridge {
+  /** FPM P1: generic protocol entry (raw envelope in, response JSON out). */
+  invoke?(requestJson: string): Promise<string>;
+  /** runtime:event fan-out subscriber (independent of the execute turn slot).
+   *  Returns an unsubscribe fn. BUG-204: idle/remote-turn chat refresh rides
+   *  this, not the single-slot execute callback. */
+  onEvent?(callback: (event: any) => void): () => void;
   lanAddress?: LanAddressFn;
   retryInit?(): Promise<{ ok: boolean; relaunched?: boolean }>;
   startHttpServer?: StartHttpServerFn;
   httpServerInfo?: HttpServerInfoFn;
-  execute(task: string, sessionId: string | undefined, cb: (err: string | null, event: any) => void, executionMode?: string, agent?: string, isolation?: boolean, agentPreset?: string, permissionPreset?: string): void;
+  execute(task: string, sessionId: string | undefined, cb: (err: string | null, event: any) => void, executionMode?: string, agent?: string, isolation?: boolean, agentPreset?: string, permissionPreset?: string, clientRequestId?: string): void;
   approve(sessionId: string, allowed: boolean, remember?: boolean): Promise<void>;
-  /** Plan fold: answer a pending exit_plan_mode review (Plan confirm card). */
-  planReviewDecision(sessionId: string, requestId: string, approved: boolean, feedback?: string): Promise<void>;
+  /** WI-247: pending-approval reconstruction face — the audit-log fold, for
+   *  UIs that missed the live `approvalRequested` relay to re-align. */
+  pendingApprovalState?(sessionId: string): Promise<{ pending: boolean; requestId?: string; toolName?: string; reason?: string | null; arguments?: string | null; callId?: string | null; askedAtMs?: number }>;
+  /** Plan fold: answer a pending exit_plan_mode review (Plan confirm card).
+   *  `preset` rides the decision — the host applies it atomically with the
+   *  approval. */
+  planReviewDecision(sessionId: string, requestId: string, approved: boolean, feedback?: string, preset?: string): Promise<void>;
   /** WI-5: agent-preset roster + deployment default for new sessions. */
   listAgentPresets?(): Promise<{ presets: { id: string; agent: string; name: string; description: string; source: string; broken: string | null; isDefault: boolean }[]; default: string }>;
   listTools(): Promise<any[]>;
@@ -3781,7 +4036,7 @@ interface StarriverBridge {
   /** WI-92: inject a user message into the RUNNING turn (kernel steer). */
   steerSession(sessionId: string, task: string): Promise<{ steered: boolean }>;
   /** WI-93: background terminal panel. */
-  listTerminals?(): Promise<{ terminals: { id: string; status: string; command?: { startedAtMs: number; finishedAtMs?: number; exitCode?: number } | null }[] }>;
+  listTerminals?(): Promise<{ terminals: { id: string; status: string; ownerSessionId?: string | null; workspace?: string | null; command?: { startedAtMs: number; finishedAtMs?: number; exitCode?: number; cmd?: string | null } | null }[] }>;
   killTerminal?(id: string): Promise<{ killed: boolean }>;
   /** WI-101: paginated session messages. */
   getSessionMessagesPage?(sessionId: string, limit?: number, before?: number): Promise<{ messages: ChatMessage[]; total: number; hasMore: boolean }>;
@@ -3808,8 +4063,28 @@ interface StarriverBridge {
   listSkillUsage(limit?: number): Promise<SkillUsageRecord[]>;
   compactSession(sessionId: string, keepRecent?: number): Promise<{ before: number; after: number }>;
   listPlugins(): Promise<PluginEntry[]>;
-  installPlugin(sourceUrl: string): Promise<PluginEntry>;
+  installPlugin(sourceUrl: string, dryRun?: boolean): Promise<PluginEntry>;
   uninstallPlugin(name: string): Promise<PluginEntry[]>;
+  /** WI-268: trusted plugin signing keys (explicit user trust store). */
+  pluginTrustList(): Promise<{ publicKey: string; label?: string | null; addedAt?: string }[]>;
+  pluginTrustAdd(publicKey: string, label?: string): Promise<{ publicKey: string; label?: string | null; addedAt?: string }[]>;
+  pluginTrustRemove(publicKey: string): Promise<{ publicKey: string; label?: string | null; addedAt?: string }[]>;
+  /** WI-261: dryRun=true previews the change summary without applying. */
+  updatePlugin(name: string, dryRun?: boolean): Promise<{
+    plugin: PluginEntry;
+    oldSha?: string | null;
+    newSha?: string | null;
+    changes: { path: string; kind: string }[];
+  }>;
+  /** WI-252: read / flip a plugin's network kill switch (enabled omitted = read). */
+  pluginNetPolicy?(plugin: string, enabled?: boolean): Promise<{ plugin: string; enabled: boolean }>;
+  /** WI-264: plugin marketplaces — add (same name = refresh) / list (cached, offline) / remove / install (SHA-locked). */
+  marketplaceAdd(url: string): Promise<MarketplaceListing>;
+  marketplaceList(): Promise<MarketplaceListing[]>;
+  marketplaceRemove(name: string): Promise<MarketplaceListing[]>;
+  marketplaceInstall(marketplace: string, plugin: string): Promise<PluginEntry>;
+  /** WI-269: refresh one marketplace's cached index from HEAD (fail-soft offline). */
+  marketplaceRefresh(name: string): Promise<MarketplaceListing>;
   listModelProviders(): Promise<ModelProvider[]>;
   marketList(): Promise<any[]>;
   // New model registry methods
@@ -3828,9 +4103,12 @@ interface StarriverBridge {
   suggestFiles?(workspaceId: string, prefix?: string): Promise<string[]>;
   listSessions(workspaceId?: string): Promise<SessionInfo[]>;
   getSessionMessages(id: string): Promise<ChatMessage[]>;
+  /** Full-history chat archive (session.archiveMessages): raw-ledger transcript incl. compaction-shadowed turns. */
+  getSessionArchiveMessages(id: string): Promise<ChatMessage[]>;
   getSessionTimeline(id: string): Promise<SessionMessage[]>;
-  /** Trajectory ledger (session.trace): chronological event stream rendered by TrajectoryView. */
   getSessionTrace(id: string): Promise<{ entries: TraceEntry[] }>;
+  /** Full-history archive (session.archive): raw ledger projection incl. compaction-shadowed spans. */
+  getSessionArchive(id: string): Promise<{ entries: TraceEntry[]; compactions: number }>;
   forkSession(sourceId: string, beforeMsgId: number, task: string): Promise<SessionInfo>;
   deleteSession(id: string): Promise<void>;
   renameSession(id: string, title: string | null): Promise<void>;
@@ -3838,12 +4116,13 @@ interface StarriverBridge {
   unarchiveSession(id: string): Promise<void>;
   assignSessionWorkspace(id: string, workspaceId: string): Promise<void>;
   listArchivedSessions(): Promise<SessionInfo[]>;
-  fetchProviderModels(baseUrl: string, apiKey?: string, engine?: 'ollama' | 'lmstudio'): Promise<{ ok: boolean; error?: string; models: { id: string; name: string; contextLength?: number }[] }>;
+  fetchProviderModels(baseUrl: string, apiKey?: string, engine?: 'ollama' | 'lmstudio', apiFormat?: string): Promise<{ ok: boolean; error?: string; models: { id: string; name: string; contextLength?: number }[] }>;
 
  // Workspaces (registry — pick an existing directory, no mkdir)
   listWorkspaces(): Promise<WorkspaceInfo[]>;
   createWorkspace(path: string): Promise<WorkspaceInfo>;
   renameWorkspace(workspaceId: string, title: string): Promise<void>;
+  pinWorkspace(workspaceId: string, pinned: boolean): Promise<void>;
   deleteWorkspace(workspaceId: string): Promise<void>;
   setActiveWorkspace(workspaceId: string | null, agent?: string): Promise<void>;
   getActiveWorkspace(agent?: string): Promise<string | null>;
@@ -3879,8 +4158,20 @@ interface StarriverBridge {
   // Open the workspace directory externally (main-process spawn)
   openTerminal?(cwd: string, command?: string): Promise<{ ok: boolean }>;
   openIDE?(cwd: string, command?: string): Promise<{ ok: boolean }>;
+  /** Turn file list Open: open ONE file with the configured editor command
+      (main-process spawn; `command` = apps.ide_command template). */
+  openFile?(path: string, command?: string): Promise<{ ok: boolean; error?: string }>;
   /** Models page "open config file": open ~/.starriver/settings.yaml in the system editor. */
   openModelsConfig?(): Promise<{ ok: boolean; error?: string }>;
+  /** WI-255 S2/S3: plugin local-engine lifecycle + shell.openExternal (plugin host only). */
+  engineStatus?(plugin: string): Promise<PluginEngineStatus>;
+  engineStartCommand?(plugin: string): Promise<{ ok: true; command: string } | { ok: false; code: string; message: string }>;
+  engineStart?(plugin: string, confirmedCommand: string): Promise<PluginEngineStatus>;
+  engineStop?(plugin: string): Promise<PluginEngineStatus>;
+  pluginOpenExternal?(args: { plugin: string; url?: string; path?: string }): Promise<{ ok: boolean; code?: string; error?: string }>;
+  /** Settings page: whether to also stop background services on exit (desktop-prefs.json, owned by the main process). */
+  getQuitStopsDaemon?(): Promise<boolean>;
+  setQuitStopsDaemon?(value: boolean): Promise<boolean>;
 
   // MCP Servers
   listMcpServers(): Promise<McpServerInfo[]>;
@@ -3903,6 +4194,8 @@ interface StarriverBridge {
   /** WI-179: jobs registry — active scheduled runs carry `sessionId`. */
   listJobs?(): Promise<JobInfo[]>;
   getSessionTrace(sessionId: string): Promise<SessionTrace>;
+  getSessionArchiveMessages?(sessionId: string): Promise<ChatMessage[]>;
+  getSessionArchive?(sessionId: string): Promise<{ entries: TraceEntry[]; compactions: number }>;
 
   // Backend health — renderer asks "is the Rust backend alive?" on mount and
   // shows a full-screen error instead of a silent zombie UI when it isn't.
@@ -4149,13 +4442,199 @@ function CreateSkillModal({ onClose, onSaved, initial }: {
 
 /* ─── PluginsTab ─── */
 
-function PluginsTab() {
+/** WI-267: plugin tab keep-alive cap (Plugins → Installed). Persists
+ *  plugins.keep_alive_cap through the settings channel and drives the live
+ *  keep-alive container immediately on save. 0 = off (unmount on switch away);
+ *  blank clears the override back to the default (3). */
+export function PluginKeepAliveSetting() {
+  const { t } = useI18n();
+  const [raw, setRaw] = useState(String(PLUGIN_KEEPALIVE_CAP));
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    Promise.resolve(window.starriver.getSettings?.())
+      .then((s: any) => { const v = s?.plugins?.keep_alive_cap; setRaw(v == null ? String(PLUGIN_KEEPALIVE_CAP) : String(v)); })
+      .catch(() => {});
+  }, []);
+  const save = () => {
+    const trimmed = raw.trim();
+    let value: number | null;
+    if (!trimmed) {
+      value = null; // clear the override → host default → renderer falls back to 3
+    } else {
+      const n = Number(trimmed);
+      if (!Number.isInteger(n) || n < 0 || n > 10) {
+        setStatus('error'); setMessage(t('settings.invalidNumber')); return;
+      }
+      value = n;
+    }
+    setStatus('saving'); setMessage('');
+    Promise.resolve(window.starriver.updateSettings?.({ plugins: { keep_alive_cap: value } }))
+      .then(() => { setKeepAliveCap(value ?? PLUGIN_KEEPALIVE_CAP); setStatus('saved'); })
+      .catch((e: any) => { setStatus('error'); setMessage(String(e?.message || e)); });
+  };
+  return (
+    <div style={{ marginBottom: 12, padding: '10px 12px', borderRadius: 6, background: 'var(--bg-soft)', border: '1px solid var(--border)' }}>
+      <SettingsField label={t('settings.keepAliveCap')} hint={t('settings.keepAliveCapHint')}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <input type="text" inputMode="numeric" value={raw} data-testid="keepalive-cap-input"
+            aria-label={t('settings.keepAliveCap')}
+            onChange={(e) => { setRaw(e.target.value); setStatus('idle'); }}
+            style={{ width: 90, padding: '6px 10px', border: '1px solid var(--border-strong)', borderRadius: 5, fontSize: 13, background: 'var(--surface)', color: 'var(--text)', outline: 'none', boxSizing: 'border-box' }} />
+          <button className="btn btn-secondary btn-small" disabled={status === 'saving'} onClick={save}>{t('settings.save')}</button>
+          <SaveStatusLine status={status} message={message} savedText={t('settings.keepAliveCapSaved')} />
+        </div>
+      </SettingsField>
+    </div>
+  );
+}
+
+/** WI-269: marketplace index auto-refresh TTL (hours). Persists
+ *  plugins.marketplace_ttl_hours; 0 = off, blank = default (24h). The marketplace
+ *  section reads this to decide whether a stale cache should be re-cloned. */
+function MarketplaceTtlSetting() {
+  const { t } = useI18n();
+  const [raw, setRaw] = useState('24');
+  const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    Promise.resolve(window.starriver.getSettings?.())
+      .then((s: any) => { const v = s?.plugins?.marketplace_ttl_hours; setRaw(v == null ? '24' : String(v)); })
+      .catch(() => {});
+  }, []);
+  const save = () => {
+    const trimmed = raw.trim();
+    let value: number | null;
+    if (!trimmed) {
+      value = null; // clear → host default → renderer falls back to 24h
+    } else {
+      const n = Number(trimmed);
+      if (!Number.isInteger(n) || n < 0 || n > 8760) {
+        setStatus('error'); setMessage(t('settings.invalidNumber')); return;
+      }
+      value = n;
+    }
+    setStatus('saving'); setMessage('');
+    Promise.resolve(window.starriver.updateSettings?.({ plugins: { marketplace_ttl_hours: value } }))
+      .then(() => { setStatus('saved'); })
+      .catch((e: any) => { setStatus('error'); setMessage(String(e?.message || e)); });
+  };
+  return (
+    <div style={{ marginBottom: 8 }}>
+      <SettingsField label={t('settings.marketplaceTtl')} hint={t('settings.marketplaceTtlHint')}>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <input type="text" inputMode="numeric" value={raw} data-testid="marketplace-ttl-input"
+            aria-label={t('settings.marketplaceTtl')}
+            onChange={(e) => { setRaw(e.target.value); setStatus('idle'); }}
+            style={{ width: 90, padding: '6px 10px', border: '1px solid var(--border-strong)', borderRadius: 5, fontSize: 13, background: 'var(--surface)', color: 'var(--text)', outline: 'none', boxSizing: 'border-box' }} />
+          <button className="btn btn-secondary btn-small" disabled={status === 'saving'} onClick={save}>{t('settings.save')}</button>
+          <SaveStatusLine status={status} message={message} savedText={t('settings.marketplaceTtlSaved')} />
+        </div>
+      </SettingsField>
+    </div>
+  );
+}
+
+/** WI-268: map a persisted signature status to its i18n key. */
+function signatureStatusKey(status?: string | null): string {
+  if (status === 'signed-trusted') return 'plugins.sigTrusted';
+  if (status === 'signed-untrusted') return 'plugins.sigUntrusted';
+  return 'plugins.sigUnsigned';
+}
+
+/** WI-269: shared two-phase plugin update — dry-run preview (SHA pair + file
+ *  summary + signature status), confirm, then apply. Returns the applied entry,
+ *  or null when cancelled / already up to date. Throws on failure so each caller
+ *  surfaces the error in its own UI. Never applies silently. */
+async function runPluginUpdateTwoPhase(name: string, t: (key: string, vars?: any) => string): Promise<PluginEntry | null> {
+  const preview = await window.starriver.updatePlugin(name, true);
+  const changes = preview.changes ?? [];
+  const oldShort = (preview.oldSha || '').slice(0, 7);
+  const newShort = (preview.newSha || '').slice(0, 7);
+  if (changes.length === 0 && (!preview.newSha || preview.newSha === preview.oldSha)) {
+    window.alert(t('plugins.upToDate', { sha: newShort || '—' }));
+    return null;
+  }
+  const shaLine = oldShort || newShort ? `${oldShort || '—'} → ${newShort || '—'}\n` : '';
+  const lines = changes.slice(0, 12)
+    .map((c) => `${c.kind === 'added' ? '+' : c.kind === 'removed' ? '-' : '~'} ${c.path}`)
+    .join('\n');
+  const more = changes.length > 12 ? `\n… +${changes.length - 12}` : '';
+  const sigLine = t('plugins.updateSigLine', { sig: t(signatureStatusKey(preview.plugin?.signatureStatus)) });
+  const summary = `${shaLine}${sigLine}\n${t('plugins.updateFiles', { count: changes.length })}\n${lines}${more}`;
+  if (!window.confirm(t('plugins.updateConfirm', { name, summary }))) return null;
+  const applied = await window.starriver.updatePlugin(name, false);
+  await syncPluginTabs();
+  return applied.plugin;
+}
+
+/** WI-268: small assurance badge next to a plugin name (unsigned / trusted /
+ *  signed-but-untrusted-key). Trust is a label, not an install gate. */
+function PluginSignatureBadge({ status }: { status?: string | null }) {
+  const { t } = useI18n();
+  const color = status === 'signed-trusted' ? 'var(--success)'
+    : status === 'signed-untrusted' ? 'var(--warning)'
+    : 'var(--text-muted)';
+  return (
+    <span style={{ fontSize: 11, color, marginLeft: 6, border: `1px solid ${color}`, borderRadius: 3, padding: '1px 5px' }}>
+      {t(signatureStatusKey(status))}
+    </span>
+  );
+}
+
+/** WI-268: manage the user's trusted plugin signing keys (import base64 ed25519
+ *  public key + optional label, remove). Explicit trust — nothing auto-trusts. */
+function PluginTrustKeys() {
+  const { t } = useI18n();
+  const [keys, setKeys] = useState<{ publicKey: string; label?: string | null }[]>([]);
+  const [pub, setPub] = useState('');
+  const [label, setLabel] = useState('');
+  const [err, setErr] = useState<string | null>(null);
+  const refresh = useCallback(async () => {
+    try { setKeys(await window.starriver.pluginTrustList()); } catch (e) { console.error(e); }
+  }, []);
+  useEffect(() => { refresh(); }, [refresh]);
+  const add = async () => {
+    if (!pub.trim()) return;
+    setErr(null);
+    try {
+      setKeys(await window.starriver.pluginTrustAdd(pub.trim(), label.trim() || undefined));
+      setPub(''); setLabel('');
+    } catch (e: any) { setErr(e?.message || String(e)); }
+  };
+  const remove = async (publicKey: string) => {
+    try { setKeys(await window.starriver.pluginTrustRemove(publicKey)); } catch (e) { console.error(e); }
+  };
+  const inputStyle = { padding: '5px 8px', border: '1px solid var(--border-strong)', borderRadius: 5, fontSize: 12, outline: 'none' } as const;
+  return (
+    <div style={{ marginBottom: 12, padding: '10px 14px', borderRadius: 6, background: 'var(--surface)', border: '1px solid var(--border)' }}>
+      <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 4 }}>{t('plugins.trustTitle')}</div>
+      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>{t('plugins.trustHint')}</div>
+      {keys.length === 0 && <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>{t('plugins.trustEmpty')}</div>}
+      {keys.map((k) => (
+        <div key={k.publicKey} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+          <code style={{ fontSize: 11, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{k.label ? `${k.label} — ` : ''}{k.publicKey}</code>
+          <button className="btn btn-secondary btn-small" style={{ fontSize: 11, padding: '2px 8px', color: 'var(--danger)' }} onClick={() => remove(k.publicKey)}>{t('plugins.trustRemove')}</button>
+        </div>
+      ))}
+      <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+        <input value={pub} onChange={(e) => setPub(e.target.value)} placeholder={t('plugins.trustKeyPlaceholder')} style={{ ...inputStyle, flex: 2 }} />
+        <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder={t('plugins.trustLabelPlaceholder')} style={{ ...inputStyle, flex: 1 }} />
+        <button className="btn btn-secondary btn-small" disabled={!pub.trim()} onClick={add}>{t('plugins.trustImport')}</button>
+      </div>
+      {err && <div style={{ fontSize: 12, color: 'var(--danger)', marginTop: 6 }}>{err}</div>}
+    </div>
+  );
+}
+
+export function PluginsTab() {
   const [plugins, setPlugins] = useState<PluginEntry[]>([]);
   const [segment, setSegment] = useState<'installed' | 'market'>('installed');
   const [market, setMarket] = useState<any[]>([]);
   const [installUrl, setInstallUrl] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const { t } = useI18n();
 
   const refreshPlugins = useCallback(async () => {
     try { setPlugins(await window.starriver.listPlugins()); } catch (e) { console.error(e); }
@@ -4169,11 +4648,36 @@ function PluginsTab() {
     if (!url.trim()) return;
     setBusy(true); setError(null);
     try {
+      // WI-268: preview first (dryRun) to surface the signature status before
+      // committing; a declared-but-invalid signature fails here, nothing written.
+      const preview = await window.starriver.installPlugin(url.trim(), true);
+      const sig = t(signatureStatusKey(preview.signatureStatus));
+      if (!confirm(t('plugins.installConfirm', { name: preview.name, sig }))) return;
       await window.starriver.installPlugin(url.trim());
       await refreshPlugins();
       await syncPluginTabs();
     } catch (e: any) { setError(e?.message || String(e)); }
     finally { setBusy(false); }
+  };
+
+  /** WI-252: per-plugin egress kill-switch state (defaults to enabled; the
+   *  host is the authority, this only mirrors `pluginTask.netPolicy`). */
+  const [netStates, setNetStates] = useState<Record<string, boolean>>({});
+  useEffect(() => {
+    let alive = true;
+    for (const p of plugins) {
+      if (!(p as any).ui?.net?.allow?.length) continue;
+      window.starriver.pluginNetPolicy?.(p.name)
+        .then((r: any) => { if (alive) setNetStates(prev => ({ ...prev, [p.name]: !!r?.enabled })); })
+        .catch(() => {});
+    }
+    return () => { alive = false; };
+  }, [plugins]);
+  const togglePluginNet = async (name: string, enabled: boolean) => {
+    try {
+      const r = await window.starriver.pluginNetPolicy?.(name, enabled);
+      setNetStates(prev => ({ ...prev, [name]: !!r?.enabled }));
+    } catch (e) { console.error(e); }
   };
 
   const handleUninstall = async (p: PluginEntry) => {
@@ -4209,8 +4713,18 @@ function PluginsTab() {
           <div style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
             <input value={installUrl} onChange={(e) => setInstallUrl(e.target.value)} placeholder="Install from local dir or git URL"
               style={{ flex: 1, padding: '6px 10px', border: '1px solid var(--border-strong)', borderRadius: 5, fontSize: 13, outline: 'none' }} />
+            {/* Browse: pick the plugin directory from the filesystem dialog
+                instead of typing the path by hand (fills the input; the user
+                still presses Install to confirm). */}
+            <button className="btn btn-secondary btn-small" disabled={busy} title="Choose a local plugin directory"
+              onClick={async () => {
+                const dir = await window.starriver.selectDirectory?.();
+                if (dir) setInstallUrl(dir);
+              }}>Browse…</button>
             <button className="btn btn-primary btn-small" disabled={busy} onClick={() => handleInstall(installUrl)}>{busy ? 'Installing...' : 'Install'}</button>
           </div>
+          <PluginKeepAliveSetting />
+          <PluginTrustKeys />
           {plugins.length === 0 && <p className="empty-text">No plugins installed. Install from the Market or a URL above.</p>}
           {plugins.map((p) => (
             <div key={p.name} style={{ padding: '10px 14px', marginBottom: 6, borderRadius: 6, background: 'var(--surface)', border: '1px solid var(--border)' }}>
@@ -4219,11 +4733,25 @@ function PluginsTab() {
                   <span style={{ fontWeight: 600, fontSize: 13 }}>{p.name}</span>
                   {p.version && <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 6 }}>v{p.version}</span>}
                   {(p as any).ui && <span style={{ fontSize: 11, color: 'var(--accent)', marginLeft: 6, background: 'var(--accent-soft)', borderRadius: 3, padding: '1px 5px' }}>UI</span>}
+                  <PluginSignatureBadge status={p.signatureStatus} />
                 </div>
                 <button className="btn btn-secondary btn-small" style={{ fontSize: 12, padding: '3px 10px', color: 'var(--danger)' }} onClick={() => handleUninstall(p)}>Uninstall</button>
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{p.description}</div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>{p.skills.length} skill(s): {p.skills.join(', ')}</div>
+              {(p as any).ui?.net?.allow?.length ? (
+                <div style={{ fontSize: 12, marginTop: 4, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ color: 'var(--text-muted)' }}>网络授权 (proxyFetch):</span>
+                  {(p as any).ui.net.allow.map((pat: string) => (
+                    <code key={pat} style={{ fontSize: 11, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 3, padding: '1px 5px' }}>{pat}</code>
+                  ))}
+                  <button className="btn btn-secondary btn-small" style={{ fontSize: 11, padding: '2px 8px' }}
+                    title="Toggle this plugin's outbound network access (pluginTask.netPolicy)"
+                    onClick={() => togglePluginNet(p.name, !(netStates[p.name] ?? true))}>
+                    {netStates[p.name] === false ? '网络已禁用 — 点击启用' : '网络已启用 — 点击禁用'}
+                  </button>
+                </div>
+              ) : null}
             </div>
           ))}
         </>
@@ -4341,7 +4869,7 @@ function CredentialDot({ state }: { state: 'configured' | 'missing' | undefined 
 }
 
 /** What the fetch-available-models probe sends: the form's live endpoint facts. */
-interface CatalogProbe { baseUrl: string; apiKey: string; engine?: 'ollama' | 'lmstudio' }
+interface CatalogProbe { baseUrl: string; apiKey: string; engine?: 'ollama' | 'lmstudio'; apiFormat?: string }
 
 /** Per-field editing-buffer key (row index + field), so keystrokes survive re-renders. */
 const capBufferKey = (index: number) => `${index}:contextLength`;
@@ -4430,7 +4958,7 @@ export function ModelCatalogEditor(props: {
         return;
       }
       const result = await window.starriver.fetchProviderModels(
-        props.probe.baseUrl.trim(), props.probe.apiKey.trim() || undefined, props.probe.engine);
+        props.probe.baseUrl.trim(), props.probe.apiKey.trim() || undefined, props.probe.engine, props.probe.apiFormat);
       if (!result.ok) { setFetchError(result.error || t('models.fetchEmpty')); return; }
       if (result.models.length === 0) { setFetchError(t('models.fetchEmpty')); return; }
       // Everything already configured starts unchecked, so adopting a
@@ -4569,6 +5097,15 @@ export function ModelCatalogEditor(props: {
                     });
                   }} />
               </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, alignSelf: 'end', paddingBottom: 6,
+                fontSize: 12, color: 'var(--text-muted)', cursor: props.disabled ? 'default' : 'pointer' }}
+                title={t('models.textOnlyModelHint')}>
+                <input type="checkbox" disabled={props.disabled}
+                  checked={v.supportsVision === false}
+                  aria-label={`${t('models.textOnlyModel')} ${index + 1}`}
+                  onChange={(e) => patch(index, { supportsVision: e.target.checked ? false : undefined })} />
+                <span>{t('models.textOnlyModel')}</span>
+              </label>
             </div>
           )}
         </div>
@@ -4643,7 +5180,7 @@ const fieldLabelStyle: React.CSSProperties = {
 /**
  * One provider's edit card: the only primary field is the API key
  * input (saving it empty keeps the stored reference); the collapsed "custom settings" holds on-demand extras (API
- * URL, custom-route display name/protocol, Ollama model paths) and the model catalog; generation knobs
+ * format above the base URL, custom-route display name/protocol, Ollama model paths) and the model catalog; generation knobs
  * like reasoning effort live under "advanced". Saving goes through the models.add registry merge.
  */
 export function ProviderEditorCard({ entry, preset, hideTitle, onClose }: {
@@ -4837,6 +5374,17 @@ export function ProviderEditorCard({ entry, preset, hideTitle, onClose }: {
                 placeholder={id} onChange={(e) => setDisplayName(e.target.value)} style={inputStyle} />
             </div>
           )}
+          {/* API Format sits right above Base URL: the wire protocol and the
+              endpoint belong together (GLM protocol switches jump the URL). */}
+          <div>
+            <label style={fieldLabelStyle}>{t('models.apiFormat')}</label>
+            <select value={apiFormat} aria-label={t('models.apiFormat')} disabled={saving}
+              onChange={(e) => onApiFormatChange(e.target.value)} style={inputStyle}>
+              <option value="openai-chat">OpenAI Chat</option>
+              <option value="openai-responses">OpenAI Responses</option>
+              <option value="anthropic">Anthropic Messages</option>
+            </select>
+          </div>
           <div>
             <label style={fieldLabelStyle}>{t('models.baseUrl')}</label>
             <input value={baseUrl} aria-label={t('models.baseUrl')} disabled={saving}
@@ -4856,7 +5404,7 @@ export function ProviderEditorCard({ entry, preset, hideTitle, onClose }: {
             presetModels={preset?.models}
             defaultVariant={defaultVariant}
             disabled={saving}
-            probe={{ baseUrl, apiKey: keyDraft, engine }}
+            probe={{ baseUrl, apiKey: keyDraft, engine, apiFormat }}
             onChange={setVariants}
             onReset={() => setVariants((preset?.models ?? []).map((mid) => ({ id: mid, name: mid })))}
             onDefaultChange={setDefaultVariant}
@@ -4887,15 +5435,6 @@ export function ProviderEditorCard({ entry, preset, hideTitle, onClose }: {
             <label style={fieldLabelStyle}>{t('models.concurrency')}</label>
             <input type="number" placeholder="4" value={concurrency} aria-label={t('models.concurrency')}
               disabled={saving} onChange={(e) => setConcurrency(e.target.value)} style={inputStyle} />
-          </div>
-          <div>
-            <label style={fieldLabelStyle}>{t('models.apiFormat')}</label>
-            <select value={apiFormat} aria-label={t('models.apiFormat')} disabled={saving}
-              onChange={(e) => onApiFormatChange(e.target.value)} style={inputStyle}>
-              <option value="openai-chat">OpenAI Chat</option>
-              <option value="openai-responses">OpenAI Responses</option>
-              <option value="anthropic">Anthropic Messages</option>
-            </select>
           </div>
           <div>
             <label style={fieldLabelStyle}>{t('models.reasoningLabel')}</label>
@@ -5055,7 +5594,7 @@ export function CustomProviderForm({ taken, onClose }: {
         presetModels={undefined}
         defaultVariant={defaultVariant}
         disabled={saving}
-        probe={{ baseUrl, apiKey: keyDraft }}
+        probe={{ baseUrl, apiKey: keyDraft, apiFormat }}
         onChange={setVariants}
         onReset={() => {}}
         onDefaultChange={setDefaultVariant}
@@ -7235,6 +7774,11 @@ const composerDrafts: Record<string, string> = {};
 export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   const { t, lang, setLang } = useI18n();
   const [messages, setMessages] = useState<Message[]>([]);
+  // Chat history base (session.archiveMessages): the full-ledger transcript —
+  // compaction-shadowed turns stay visible, each fold marked by a
+  // role="compaction" row that reuses the live-stream CompactionRow
+  // rendering. The live streaming tail is appended on top of this snapshot.
+  const [archiveMessages, setArchiveMessages] = useState<Message[] | null>(null);
   // Stale-todo watermark for the Todo widget: TaskStarted on a fresh turn
   // hides the previous turn's fully-completed todo list until this turn
   // writes a fresh todo_write (in-progress lists stay visible across turns).
@@ -7271,7 +7815,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
       else localStorage.removeItem('starriver-goal-budget');
     } catch { /* storage unavailable */ }
   };
-  const [terminals, setTerminals] = useState<{ id: string; status: string; startedAtMs: number; command?: { startedAtMs: number; finishedAtMs?: number; exitCode?: number } | null }[]>([]);
+  const [terminals, setTerminals] = useState<{ id: string; status: string; startedAtMs: number; ownerSessionId?: string | null; workspace?: string | null; command?: { startedAtMs: number; finishedAtMs?: number; exitCode?: number; cmd?: string | null } | null }[]>([]);
   // Terminal ids whose idle state was already surfaced at a turn's settle —
   // one reminder per terminal per idle episode (re-armed once it shows
   // activity again).
@@ -7304,7 +7848,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   // so the Enter handler never reads a stale closure.
   const sendingRef = useRef(false);
   sendingRef.current = sending;
-  // 远端回合重放的防抖计时器（traceSnapshot 驱动）。
+  // Debounce timer for remote-turn replay (driven by traceSnapshot).
   const remoteResyncTimerRef = useRef<number | null>(null);
   const queueSeqRef = useRef(0);
   const [queueItems, setQueueItems] = useState<{ id: string; text: string }[]>([]);
@@ -7528,6 +8072,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   const wsCtx = useWorkspaces();
   const {
     workspaces,
+    sessions,
     archivedSessions,
     activeWorkspaceId,
     setActiveWorkspaceId,
@@ -7539,6 +8084,17 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     handleUnarchive,
     newConvSeq,
   } = wsCtx;
+  // Workspace filter: show only background terminals started by this workspace (including its sessions). Old data /
+  // host-level terminals missing the workspace field still show — no data is hidden.
+  const activeWorkspacePath = workspaces.find(w => w.id === activeWorkspaceId)?.path ?? null;
+  const workspaceTerminals = useMemo(
+    () => terminals.filter(x => !x.workspace || !activeWorkspacePath || x.workspace === activeWorkspacePath),
+    [terminals, activeWorkspacePath],
+  );
+  const sessionTitleOf = useCallback(
+    (sid?: string | null) => (sid ? sessions.find(s => s.id === sid)?.title : undefined),
+    [sessions],
+  );
  /** Middle-column view: conversation (message stream) | trajectory (-style ledger). */
   const [view, setView] = useState<'chat' | 'trajectory'>('chat');
   const [gitStatus, setGitStatus] = useState<WorktreeStatus | null>(null);
@@ -7555,6 +8111,28 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   const [instructionsTruncated, setInstructionsTruncated] = useState(false);
   const messagesRef = useRef<Message[]>([]);
   const sessionIdRef2 = useRef<string>('');
+  // The session the user just LEFT via New Task / new session. Its TaskStarted /
+  // sessionStarted events must not re-adopt it into the empty New Task view:
+  // adoption at 2026-11-01 re-opened the closed conversation whenever the
+  // still-running session (queued turn, scheduled run, external harness)
+  // emitted after the clear — the exact "New Task pops the old session" report.
+  const lastClosedSessionRef = useRef<string>('');
+  const dropDiagTsRef = useRef(0);
+  // New-task diagnostics (2026-11-01): one line per open/close/restore/adopt
+  // transition lands in <userData>/newtask-diag.log (via main), so a repro
+  // can be reconstructed exactly without devtools.
+  const diag = useCallback((what: string, extra?: Record<string, unknown>) => {
+    try {
+      window.starriver.appendDiag?.(JSON.stringify({
+        t: new Date().toISOString(), what,
+        sid: activeSessionId || null,
+        ref: sessionIdRef2.current || null,
+        sending: sendingRef.current,
+        msgs: messagesRef.current.length,
+        ...extra,
+      }));
+    } catch { /* diagnostics must never break the app */ }
+  }, [activeSessionId]);
   // Thread fork/backtrack: backtrack picker state + delete second confirmation
   const [backtrackOpen, setBacktrackOpen] = useState(false);
   const [backtrackMessages, setBacktrackMessages] = useState<SessionMessage[]>([]);
@@ -7570,11 +8148,22 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   // an execution reference (the review card itself closes on decision).
   const [lastPlan, setLastPlan] = useState<string | null>(null);
   const [planApproved, setPlanApproved] = useState(false);
-  const [planPanelOpen, setPlanPanelOpen] = useState(false);
-  // Panel file tab (review): a turn's changed file opened as a diff alongside
+  // Doc-viewer panel (2026-11-10 design): the panel is a multi-document viewer
+  // — plan tab + any number of diff tabs, zoomable, and hideable WITHOUT
+  // dropping the open documents (the toolbar button brings it back).
+  const [panelOpen, setPanelOpen] = useState(false);
+  // Panel file tabs (review): a turn's changed files open as diffs alongside
   // the Plan tab. The diff text is the turn-event snapshot — exact for the
-  // reviewed change and worktree-correct by construction.
-  const [reviewFile, setReviewFile] = useState<{ path: string; text: string } | null>(null);
+  // reviewed change and worktree-correct by construction. Re-opening a path
+  // that is already open refreshes its snapshot and activates the tab.
+  const [panelDocs, setPanelDocs] = useState<{ id: string; path: string; text: string }[]>([]);
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  // Panel zoom: font scale for the panel body (diff + plan markdown).
+  // 0.5–2.0 in 0.1 steps; Ctrl/Cmd +/-/0 and Ctrl/Cmd+wheel on the body.
+  const [panelZoom, setPanelZoom] = useState(1);
+  const clampPanelZoom = (z: number) => Math.min(2, Math.max(0.5, Math.round(z * 10) / 10));
+  const zoomPanel = (dir: 1 | -1) => setPanelZoom(z => clampPanelZoom(z + dir * 0.1));
+  const resetPanelZoom = () => setPanelZoom(1);
   // Fullscreen viewer for the diff shown in the right panel (Esc / ✕ closes).
   const [diffFull, setDiffFull] = useState(false);
   useEffect(() => {
@@ -7584,10 +8173,79 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [diffFull]);
   const [panelTab, setPanelTab] = useState<'plan' | 'file'>('plan');
+  const activeDoc = panelDocs.find(d => d.id === activeDocId) || null;
+  const MAX_PANEL_DOCS = 10;
   const openReviewFile = (path: string, text: string) => {
-    setReviewFile({ path, text });
+    const existing = panelDocs.find(d => d.path === path);
+    if (existing) {
+      // Same path again: the newer turn snapshot wins, tab just activates.
+      setPanelDocs(prev => prev.map(d => (d.id === existing.id ? { ...d, text } : d)));
+      setActiveDocId(existing.id);
+    } else {
+      const doc = { id: crypto.randomUUID(), path, text };
+      // Cap the tab strip: FIFO-evict the oldest inactive doc past the cap so
+      // a long session cannot grow the strip without bound.
+      setPanelDocs(prev => {
+        let kept = prev;
+        while (kept.length >= MAX_PANEL_DOCS) {
+          const drop = kept.find(d => d.id !== activeDocId) || kept[0];
+          kept = kept.filter(d => d.id !== drop.id);
+        }
+        return [...kept, doc];
+      });
+      setActiveDocId(doc.id);
+    }
     setPanelTab('file');
+    setPanelOpen(true);
   };
+  /** Open (2026-11-11): the file-change row's external launch — configured
+   *  editor via openFileWithEditor, panel when none is set. */
+  const openFileExternally = (path: string, text: string) => {
+    void openFileWithEditor(path, text, {
+      openInPanel: openReviewFile,
+      showError: wsCtx.showError,
+      label: t,
+    });
+  };
+  const closePanelDoc = (id: string) => {
+    const idx = panelDocs.findIndex(d => d.id === id);
+    if (idx < 0) return;
+    const next = panelDocs.filter(d => d.id !== id);
+    setPanelDocs(next);
+    if (id === activeDocId) {
+      // Activate the neighbour (prefer the one to the left, like editors do).
+      setActiveDocId(next.length ? next[Math.max(0, idx - 1)].id : null);
+      if (!next.length && !lastPlan) setPanelOpen(false);
+      else if (!next.length) setPanelTab('plan');
+    }
+  };
+  // Panel zoom shortcuts: only while the panel is visible, so the composer
+  // and conversation keep their normal keys.
+  useEffect(() => {
+    if (!panelOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key === '=' || e.key === '+') { e.preventDefault(); zoomPanel(1); }
+      else if (e.key === '-' || e.key === '_') { e.preventDefault(); zoomPanel(-1); }
+      else if (e.key === '0') { e.preventDefault(); resetPanelZoom(); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [panelOpen]);
+  // Ctrl/Cmd+wheel zoom on the panel body — a non-passive NATIVE listener so
+  // the event can be prevented (Chromium otherwise page-zooms the whole app).
+  const panelBodyRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = panelBodyRef.current;
+    if (!panelOpen || !el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      setPanelZoom(z => Math.min(2, Math.max(0.5, Math.round((z + (e.deltaY < 0 ? 0.1 : -0.1)) * 10) / 10)));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [panelOpen]);
   // Plan phase for the status bar: planning (read-only) vs executing (the
   // review approved and the sandbox was released back to workspace-write).
   // Plan phase for the status bar: planning (read-only) vs executing (the
@@ -7625,11 +8283,16 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   const loadSessionMessages = useCallback(async (sessionId: string) => {
     try {
       const gen = ++loadGenRef.current;
+      window.starriver.appendDiag?.(JSON.stringify({ t: new Date().toISOString(), what: 'load-start', target: sessionId, gen }));
       // WI-126: load the WHOLE history up front (user decision — no more
       // "load earlier" paging). The no-limit session.messages call keeps
       // server-stamped seqs (BUG-86 fork anchors read straight off the rows).
       const msgs = await window.starriver.getSessionMessages(sessionId);
-      if (gen !== loadGenRef.current) return;
+      if (gen !== loadGenRef.current) {
+        window.starriver.appendDiag?.(JSON.stringify({ t: new Date().toISOString(), what: 'load-aborted', target: sessionId, gen, cur: loadGenRef.current }));
+        return;
+      }
+      window.starriver.appendDiag?.(JSON.stringify({ t: new Date().toISOString(), what: 'load-done', target: sessionId, gen, n: msgs.length }));
       let loaded: Message[] = msgs.map((m: any) => ({
         id: crypto.randomUUID(), role: m.role as Message['role'], content: m.content,
         seq: m.seq ?? undefined,
@@ -7686,9 +8349,12 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
         })
         .catch((e) => console.error('[Coding] getPermission(session) failed:', e));
       // The Plan panel shows the live plan of THIS session only — a reopened
-      // session has no renderer-side plan readback yet.
+      // session has no renderer-side plan readback yet. The doc tabs are the
+      // session's diff snapshots — same leak family, cleared with the plan.
       setLastPlan(null);
-      setPlanPanelOpen(false);
+      setPanelOpen(false);
+      setPanelDocs([]);
+      setActiveDocId(null);
       setPlanApproved(false);
     } catch (e) { console.error('[Coding] Load session error:', e); }
   }, []);
@@ -7730,6 +8396,44 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   };
 
   const [approval, setApproval] = useState<{ tool: string; reason: string; params?: any; resolve: (allowed: boolean, remember?: boolean) => void } | null>(null);
+  // WI-247: mirror for non-reactive readers (the delayed live-loss recovery
+  // timer below) so a restored card is never set twice.
+  const approvalRef = useRef<{ tool: string; reason: string; params?: any; resolve: (allowed: boolean, remember?: boolean) => void } | null>(null);
+  useEffect(() => { approvalRef.current = approval; }, [approval]);
+  // WI-247: one delayed audit-log re-alignment per live tool call. A tool
+  // whose `approvalRequested` relay went missing (broadcast lag, missed
+  // re-arm) must not wedge the turn behind an invisible card — by the time
+  // this fires, a healthy relay has already set the panel (no-op) and a
+  // lost one gets restored from the host fold.
+  const approvalRecoverTimerRef = useRef<number | null>(null);
+  const armApprovalRecovery = useCallback(() => {
+    if (approvalRecoverTimerRef.current) clearTimeout(approvalRecoverTimerRef.current);
+    approvalRecoverTimerRef.current = window.setTimeout(() => {
+      approvalRecoverTimerRef.current = null;
+      if (approvalRef.current) return;
+      const sid = sessionIdRef.current;
+      if (!sid) return;
+      window.starriver.pendingApprovalState?.(sid).then((state) => {
+        if (approvalRef.current) return;
+        if (!state || !state.pending || !state.requestId) return;
+        if (sessionIdRef.current !== sid) return;
+        setApproval({
+          tool: state.toolName || '',
+          reason: state.reason || '',
+          params: state.arguments || {},
+          resolve: (allowed: boolean, remember?: boolean) => {
+            if (sessionIdRef.current) {
+              window.starriver.approve(sessionIdRef.current, allowed, remember ?? false).catch(console.error);
+            }
+            setApproval(null);
+          },
+        });
+      }).catch(() => {});
+    }, 1500);
+  }, []);
+  useEffect(() => () => {
+    if (approvalRecoverTimerRef.current) clearTimeout(approvalRecoverTimerRef.current);
+  }, []);
   // WI-67 user-questions: an agent ask surfaces here and renders as a
   // composer-side question card (options + free text).
   const [question, setQuestion] = useState<{
@@ -7739,10 +8443,134 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Displayed chat transcript: the full-ledger archive as the history base —
+  // compacted spans stay visible with their compaction markers — plus the
+  // live tail: streaming rows carry no server seq yet, and any seq beyond
+  // the archive snapshot is history that landed after it was taken. Before
+  // the archive resolves, the live transcript renders alone.
+  const displayMessages = useMemo<Message[]>(() => {
+    if (!archiveMessages) return messages;
+    const maxSeq = archiveMessages.reduce((a, m) => Math.max(a, m.seq ?? 0), 0);
+    const tail = messages.filter((m) => m.seq == null || m.seq > maxSeq);
+    return tail.length ? [...archiveMessages, ...tail] : archiveMessages;
+  }, [archiveMessages, messages]);
+
   const showError = useCallback((msg: string) => {
     setErrorMsg(msg);
     setTimeout(() => setErrorMsg(null), 4000);
   }, []);
+
+  // 2026-11-13 self-heal backfill: the archive snapshot loads once per open,
+  // and mid-turn content rides the live event tail. When that tail breaks
+  // (stop watchdog fires, "no live agent" reset, or the 10s liveness probe
+  // finds the backend already finished), the ledger holds turns this view
+  // never rendered — re-fetch the snapshot and TRUST it: live rows carry no
+  // server seq and cannot be reconciled, so they are dropped in favour of
+  // the authoritative projection.
+  const reloadArchive = useCallback((sid: string) => {
+    if (!sid) return;
+    window.starriver.getSessionArchiveMessages?.(sid)
+      .then((msgs: any[]) => {
+        if (sessionIdRef2.current !== sid || !Array.isArray(msgs)) return;
+        setArchiveMessages(msgs.map((m: any) => ({
+          id: crypto.randomUUID(), role: m.role as Message['role'], content: m.content,
+          seq: m.seq ?? undefined,
+          ts: m.ts ?? undefined,
+          usage: m.usage ?? undefined,
+          durationMs: m.durationMs ?? undefined,
+          doneTs: m.doneTs ?? undefined,
+          fileChanges: m.fileChanges ?? undefined,
+        })));
+        setMessages([]);
+        messagesRef.current = [];
+      })
+      .catch(() => { /* snapshot refetch is best-effort */ });
+  }, []);
+
+  // 10s liveness probe while a turn is running: if the backend finished the
+  // turn but the terminal event never arrived (dead event tail), converge the
+  // UI exactly like a terminal event would — drop the run state and backfill
+  // from the archive. `cancel` is deliberately NOT used as the probe: on a
+  // live turn it would actually cancel.
+  useEffect(() => {
+    if (!sending) return;
+    const iv = setInterval(() => {
+      const sid = sessionIdRef2.current;
+      if (!sid) return;
+      void window.starriver.listRunningSessions?.().then((ids: string[]) => {
+        if (Array.isArray(ids) && !ids.includes(sid) && sessionIdRef2.current === sid) {
+          sendingRef.current = false;
+          setSending(false);
+          setStaleBusy(false);
+          assistantIdRef.current = null;
+          reloadArchive(sid);
+        }
+      }).catch(() => {});
+    }, 10000);
+    return () => clearInterval(iv);
+  }, [sending, reloadArchive]);
+
+  // Chat archive (session.archiveMessages): fetched once per session on
+  // open; the transcript always shows the full ledger plus the live tail.
+  // The fetch effect owns the archive lifecycle: entering a session drops
+  // the previous one synchronously, so a history-load finishing later can
+  // never wipe an archive that belongs to the current session.
+  const archiveSessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeSessionId || archiveSessionRef.current === activeSessionId) return;
+    archiveSessionRef.current = activeSessionId;
+    setArchiveMessages(null);
+    let stale = false;
+    window.starriver.getSessionArchiveMessages?.(activeSessionId)
+      .then((msgs: any[]) => {
+        if (stale) return;
+        setArchiveMessages(msgs.map((m: any) => ({
+          id: crypto.randomUUID(), role: m.role as Message['role'], content: m.content,
+          seq: m.seq ?? undefined,
+          ts: m.ts ?? undefined,
+          usage: m.usage ?? undefined,
+          durationMs: m.durationMs ?? undefined,
+          doneTs: m.doneTs ?? undefined,
+          fileChanges: m.fileChanges ?? undefined,
+        })));
+      })
+      .catch(() => { if (!stale) setArchiveMessages([]); });
+    return () => { stale = true; };
+  }, [activeSessionId]);
+
+  // BUG-204: idle/remote-turn chat refresh must NOT depend on the execute
+  // send-callback (the `turnHandler` single slot in preload). When no local
+  // execute armed that slot — opening an existing session while a queued /
+  // remote / resumed turn runs, or another view's execute replaced the slot —
+  // the chat received no events and never re-fetched, so it froze while the
+  // trajectory (which re-fetches the ledger on mount) stayed current. Ride
+  // the runtime:event fan-out (`onEvent`, always alive regardless of the turn
+  // slot): on a traceSnapshot for the active session, replay the session
+  // history (debounced). Local turns keep optimistic rendering — the sending
+  // gate skips this. Single source of truth: the send-callback's
+  // `traceSnapshot` case no longer replays (it would double-fire when armed).
+  useEffect(() => {
+    const off = window.starriver.onEvent?.((envelope: any) => {
+      if (!envelope || envelope.type !== 'traceSnapshot') return;
+      const snapSid: string | undefined =
+        envelope.payload?.sessionId ?? envelope.payload?.session_id;
+      if (!snapSid || snapSid !== sessionIdRef2.current || sendingRef.current) return;
+      if (remoteResyncTimerRef.current == null) {
+        remoteResyncTimerRef.current = window.setTimeout(() => {
+          remoteResyncTimerRef.current = null;
+          const sid = sessionIdRef2.current;
+          if (sid && !sendingRef.current) void loadSessionMessages(sid);
+        }, 800);
+      }
+    });
+    return () => {
+      off?.();
+      if (remoteResyncTimerRef.current != null) {
+        clearTimeout(remoteResyncTimerRef.current);
+        remoteResyncTimerRef.current = null;
+      }
+    };
+  }, [loadSessionMessages]);
 
   // On mount, load the deployment default as the initial staged mode for new
  // sessions (binding: the mode locks per session at creation; the global
@@ -7803,13 +8631,15 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   // remounts after a tab switch.
   useEffect(() => {
     if (activeSessionId === sessionIdRef2.current) return;
+    const outgoing = sessionIdRef2.current;
+    diag('switch', { from: outgoing || null, to: activeSessionId || null });
     sessionIdRef2.current = activeSessionId;
     // The stop/approval ref must track the OPEN session too: it only filled
     // from live TaskStarted/sessionStarted events, so after a restart / tab
     // switch / session remount Stop resolved to "" — the click armed the
     // 20s watchdog and NEVER sent a cancel (host log for session
     // e3d6121b on 2026-10-07: zero `cancel requested` all day while the
-    // user pressed 结束 twice).
+    // user pressed Stop twice).
     sessionIdRef.current = activeSessionId;
     // BUG-92: view state is per-session — reset it on EVERY switch (A→B
     // included), not only when leaving for the empty/new-task state. The
@@ -7820,7 +8650,9 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     setGoalInfo(null);
     setDoctorReport(null);
     setLastPlan(null);
-    setPlanPanelOpen(false);
+    setPanelOpen(false);
+    setPanelDocs([]);
+    setActiveDocId(null);
     setPlanApproved(false);
     // Same leak family, found in the 2026-10-07 sweep: the previous
     // session's run state, pending approval/question cards, turn meta and
@@ -7834,25 +8666,74 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     setTurnSummary(null);
     stopControl.reset();
     if (!activeSessionId) {
+      // Closing the view must also invalidate any in-flight history load:
+      // loadSessionMessages' generation guard is only advanced by a NEWER
+      // load, so a pending getSessionMessages for the session being closed
+      // would resolve after this clear, pass the guard, and re-open the
+      // conversation (setMessages + setActiveSessionId) over the New Task
+      // screen — the 2026-11-01 "New Task pops the old session" report. All of that
+      // callback's continuations re-check the guard, so one bump kills them.
+      loadGenRef.current++;
+      if (outgoing) lastClosedSessionRef.current = outgoing;
+      diag('close-clear', { shield: outgoing || null });
       setMessages([]);
       messagesRef.current = [];
+      // The chat-archive projection dies with the view too: displayMessages
+      // merges `archiveMessages` under `messages`, so a surviving archive kept
+      // rendering the closed session's transcript on the New Task screen
+      // (2026-11-02 "the New Task screen is still messy" — hero + composer + the previous
+      // conversation's markdown all stacked in one view). archiveSessionRef
+      // resets with it so re-opening the same session refetches the archive
+      // instead of skipping the load.
+      setArchiveMessages(null);
+      archiveSessionRef.current = null;
       setStaleBusy(false);
       setQueue([]);
       return;
     }
+    lastClosedSessionRef.current = '';
     // BUG-96: re-arm the busy/Stop affordance from the backend's single
     // input slot — the renderer's own run state dies on reload while the
     // turn task (and the slot) lives on. This is ALSO what keeps the
     // composer honest per OPEN session: `sending` is reset above (it
     // belonged to session A's execute), so an idle session B must show
-    // 发送 — the button keys on `sending || staleBusy`, and only the
+    // Send — the button keys on `sending || staleBusy`, and only the
     // backend slot registry knows whether B itself is running. staleBusy
     // deliberately keeps the composer in SEND mode (BUG-96/141 contract);
-    // it only swaps the button to 停止.
+    // it only swaps the button to Stop.
     window.starriver.listRunningSessions?.().then((ids: string[]) => {
       setStaleBusy(Array.isArray(ids) && ids.includes(activeSessionId));
     }).catch(() => {});
     refreshQueueRef.current(activeSessionId);
+    // WI-247: approval re-alignment. The block above cleared the approval
+    // card with the rest of the per-session state; a pending approval in
+    // THIS session must not stay invisible just because its live
+    // `approvalRequested` relay was missed (reconnect gap, app reload,
+    // missed turn re-arm). Re-derive it from the host's audit-log fold and
+    // restore the panel when the session still has an unanswered ask. A
+    // stale response (user already switched again) is dropped by the
+    // session check; a host that answers `pending:false` simply keeps the
+    // cleared state.
+    {
+      const alignSession = activeSessionId;
+      window.starriver.pendingApprovalState?.(alignSession).then((state: any) => {
+        if (sessionIdRef.current !== alignSession) return;
+        if (state && state.pending && state.requestId) {
+          setApproval({
+            tool: state.toolName || '',
+            reason: state.reason || '',
+            params: state.arguments || {},
+            resolve: (allowed: boolean, remember?: boolean) => {
+              if (sessionIdRef.current) {
+                window.starriver.approve(sessionIdRef.current, allowed, remember ?? false).catch(console.error);
+              }
+              setApproval(null);
+            },
+          });
+        }
+      }).catch(() => {});
+    }
+    diag('open-load', { target: activeSessionId });
     void loadSessionMessages(activeSessionId);
   }, [activeSessionId, loadSessionMessages]);
 
@@ -7863,8 +8744,20 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   useEffect(() => {
     if (newConvSeq === lastConvSeqRef.current) return;
     lastConvSeqRef.current = newConvSeq;
+    // Same two invalidations as the sync effect's close path: kill in-flight
+    // history loads and shield the just-closed session from event adoption.
+    // (requestNewConversation bumps both setActiveSessionId('') and this seq;
+    // whichever effect runs first records the shield.)
+    if (sessionIdRef2.current) lastClosedSessionRef.current = sessionIdRef2.current;
+    loadGenRef.current++;
+    diag('newconv-reset', {});
     setMessages([]);
     messagesRef.current = [];
+    // Same archive reset as the sync effect's close path (see there): a
+    // surviving archive projection re-renders the old transcript over the
+    // New Task hero screen.
+    setArchiveMessages(null);
+    archiveSessionRef.current = null;
     setTodoHideUpTo(0);
     setQueue([]);
     setSessionUsage({ in: 0, out: 0 });
@@ -7946,9 +8839,9 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   // null → Ungrouped (the Chat Agent keeps no workspace binding).
   const [chatWorkspaceId, setChatWorkspaceId] = useState<string | null>(null);
 
-  // WI-152 S2: resolve the image gate from the staged agent's active route.
-  // The resolved `visionSupported` (declaration > built-in table) decides;
-  // an unknown provider defaults to permissive (backend strips if wrong).
+  // WI-152 v3 (per-model declaration): resolve the image gate from the staged agent's
+  // active route. The active model's declaration decides; undeclared
+  // defaults to permissive (a wrong claim surfaces the provider's error).
   const activeModelKey = stagedChat ? chatModelId : activeModelId;
   useEffect(() => {
     const disabled = !imagesAcceptedForRoute(models, activeModelKey);
@@ -8086,8 +8979,17 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     if (codingFollowRef.current) bottomRef.current?.scrollIntoView({ block: 'end' });
   }, [messages]);
 
-  const addMessage = useCallback((role: Message['role'], content: string, streaming?: boolean, toolName?: string, meta?: unknown) => {
-    const msg: Message = { id: crypto.randomUUID(), role, content, streaming, toolName, ts: Date.now(), meta };
+  const addMessage = useCallback((role: Message['role'], content: string, streaming?: boolean, toolName?: string, meta?: unknown, toolInput?: string) => {
+    const msg: Message = { id: crypto.randomUUID(), role, content, streaming, toolName, ts: Date.now(), meta, toolInput };
+    if (!sessionIdRef2.current) {
+      // THE smoking-gun probe: any message appended while NO session is open
+      // is what re-materializes the closed conversation over the New Task
+      // screen (messages.length>0 flips inSession). Record who did it.
+      window.starriver.appendDiag?.(JSON.stringify({
+        t: new Date().toISOString(), what: 'PAINT-ON-EMPTY',
+        role, head: content.slice(0, 80), streaming: !!streaming, toolName: toolName ?? null,
+      }));
+    }
     setMessages((prev) => [...prev, msg]);
     return msg.id;
   }, []);
@@ -8178,15 +9080,19 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   // Fourth arg: cancel resolved false — the backend has no live turn for this
   // session, so the composer's Stop state is stale (the turn's terminal event
   // never reached this view). Drop the run state and flip back to Send
-  // instead of wedging until the user clicks 新建 task (2026-10-12 report).
+  // instead of wedging until the user clicks New Task (2026-10-12 report).
+  // Both callbacks also backfill from the archive (2026-11-13): a dead event
+  // tail means the ledger holds turns this view never rendered.
   const stopControl = useTaskStop(sessionIdRef, useCallback((text: string) => {
     addMessage('tool', text, false);
-  }, [addMessage]), sessionIdRef2, useCallback(() => {
+    reloadArchive(sessionIdRef2.current);
+  }, [addMessage, reloadArchive]), sessionIdRef2, useCallback(() => {
     sendingRef.current = false;
     setSending(false);
     setStaleBusy(false);
     addMessage('tool', t('common.turnAlreadyEnded'), false);
-  }, [addMessage, t]));
+    reloadArchive(sessionIdRef2.current);
+  }, [addMessage, t, reloadArchive]));
 
   // BUG-96: recover a session whose previous turn still holds the single
   // input slot (renderer lost its run state or the turn hung). Cancel the
@@ -8432,8 +9338,14 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     // Thumbnails ride the bubble ABOVE the text: image refs first, then the
     // typed message — UserMessageContent renders refs as thumbnails.
     const userDisplay = [imageRefs, text].filter(Boolean).join('\n');
+    // WI-216: correlate the optimistic echo with its durable row. The id
+    // rides session.execute; the `userMessageCommitted` receipt stamps the
+    // echo with the ledger seq so the archive/tail merge dedupes — without
+    // it a fresh session renders the prompt twice (echo + archive row) until
+    // the session is reopened.
+    const echoRequestId = crypto.randomUUID();
     codingFollowRef.current = true; // a fresh send re-engages tail following
-    addMessage('user', userDisplay);
+    addMessage('user', userDisplay, false, undefined, { requestId: echoRequestId });
     // Invocation marker: if the task starts with a skill slash command, show it.
     // Skill `command` values are slash-less — strip the leading '/' or the
     // ⚡ marker never matches.
@@ -8778,7 +9690,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     // preset here; the composer's onChange path handles mid-session switches.
     const freshPermissionPreset = sessionIdRef2.current || stagedChat ? undefined
       : (permissionPresetRef.current || undefined);
-    const send = (cb: (err: string | null, event: any) => void) => window.starriver.execute(taskText, sessionIdRef2.current || undefined, cb, freshExecutionMode, runAgent, stagedChat ? undefined : isolated, freshAgentPreset, freshPermissionPreset);
+    const send = (cb: (err: string | null, event: any) => void) => window.starriver.execute(taskText, sessionIdRef2.current || undefined, cb, freshExecutionMode, runAgent, stagedChat ? undefined : isolated, freshAgentPreset, freshPermissionPreset, echoRequestId);
     send((err, event) => {
       if (err) {
         if (/SESSION_BUSY|single input slot|active turn/i.test(String(err))) {
@@ -8839,8 +9751,8 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
       // TaskStarted may pass — it re-engages its own session (and carries
       // session_id); anything else would pollute the open transcript with
       // another session's stream.
-      // 逐字节实时一致（开放回合快照流）：远端（手机/Web）发起的回合以
-      // 「重放会话历史」在桌面对齐——快照事件需穿过空闲门。
+      // Byte-for-byte live consistency (open-turn snapshot stream): turns started remotely (phone/Web) align on the
+      // desktop by "replaying session history" — snapshot events must pass the idle gate.
       if (!sendingRef.current
           && (event.type || event.eventType) !== 'TaskStarted'
           && (event.type || event.eventType) !== 'traceSnapshot') {
@@ -8862,14 +9774,36 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           && eventType !== 'TaskStarted' && eventType !== 'sessionStarted') {
         return;
       }
+      // New Task idle gate: an EMPTY open-session ref passes events only while
+      // this view has a send in flight (the pre-sessionStarted turnError case
+      // above). Otherwise the empty ref means the user CLOSED the session —
+      // and a background session's stream (a still-running turn, queued or
+      // scheduled run) must not paint over the hero screen: the first chunk
+      // sets messages.length>0 and the view flips straight back into the
+      // closed conversation (2026-11-01 "New Task pops the wrong screen" — third
+      // vector, after load-resurrection and event-adoption were shielded).
+      if (eventSid && !sessionIdRef2.current && !sendingRef.current
+          && eventType !== 'TaskStarted' && eventType !== 'sessionStarted') {
+        if (Date.now() - dropDiagTsRef.current > 500) {
+          dropDiagTsRef.current = Date.now();
+          diag('ev-drop-idle', { type: eventType, evSid: eventSid });
+        }
+        return;
+      }
 
       switch (event.type || event.eventType || '') {
         case 'TaskStarted':
           if (event.session_id) {
-            sessionIdRef.current = event.session_id;
-            if (!sessionIdRef2.current) {
-              sessionIdRef2.current = event.session_id;
-              setActiveSessionId(event.session_id);
+            // Shield: the session the user just left (New Task) must not pull
+            // itself back into the empty view when its next queued/scheduled
+            // turn starts. Any OTHER session still adopts (the fresh session
+            // created by a send from the New Task screen arrives this way).
+            if (event.session_id !== lastClosedSessionRef.current) {
+              sessionIdRef.current = event.session_id;
+              if (!sessionIdRef2.current) {
+                sessionIdRef2.current = event.session_id;
+                diag('adopt-TaskStarted', { sid: event.session_id });
+                setActiveSessionId(event.session_id);
               // The host files the fresh session under its workspace before
               // the first execution spawns, so this refresh already sees the
               // projcache row — the new task appears under its workspace
@@ -8887,6 +9821,9 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
               // post-TaskStarted best-effort write is gone: it silently lost
               // races and left the engine on manual while the UI showed the
               // picked preset.
+              }
+            } else {
+              diag('shield-skip-TaskStarted', { sid: event.session_id });
             }
           }
           // Queue auto-claim: the agent driver opens the next turn from the
@@ -9031,7 +9968,8 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           // no ToolCallStart preceded (accumulator path) — never renders "undefined".
           if (mid) {
             const cmd = toolCommandOf(event.input);
-            updateMessage(mid, cmd ? `🔧 ${tname}: ${cmd}` : `🔧 ${tname || 'tool'}`, false);
+            const args = toolArgsJson(event.input);
+            updateMessage(mid, cmd ? `🔧 ${tname}: ${cmd}` : args ? `🔧 ${tname}: ${args}` : `🔧 ${tname || 'tool'}`, false);
           }
           break;
         }
@@ -9055,7 +9993,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           } else {
             // BUG-147 defense-in-depth: an unpaired OK result with no card
             // payload carries zero renderable information — the inline path
-            // would draw a bare "Tool ✓成功" ghost card (the compaction-prune
+            // would draw a bare "Tool ✓success" ghost card (the compaction-prune
             // leak's shape; the orphan path drops its output by
             // construction). The relay now filters prune rewrites at the
             // source; this catches anything that still slips through.
@@ -9089,15 +10027,39 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           {
           const sid = event.sessionId ?? event.session_id;
           if (sid) {
-            sessionIdRef.current = sid;
-            if (!sessionIdRef2.current) {
-              sessionIdRef2.current = sid;
-              setActiveSessionId(sid);
+            // Same shield as TaskStarted: the just-closed session's own
+            // sessionStarted must not re-open it over the New Task screen.
+            if (sid !== lastClosedSessionRef.current) {
+              sessionIdRef.current = sid;
+              if (!sessionIdRef2.current) {
+                sessionIdRef2.current = sid;
+                diag('adopt-sessionStarted', { sid });
+                setActiveSessionId(sid);
+              }
+            } else {
+              diag('shield-skip-sessionStarted', { sid });
             }
           }
           stopControl.onTaskStarted();
           break;
           }
+        case 'userMessageCommitted': {
+          // WI-216: the durable user/message landed — retire the optimistic
+          // echo by stamping the ledger seq carried in the receipt. The
+          // archive/tail merge (`seq == null || seq > maxSeq`) then hides the
+          // echo once the archive lands, killing the fresh-session double
+          // bubble; until then the echo still renders exactly once.
+          const sid = event.sessionId ?? event.session_id;
+          const rpcId = event.rpcId ?? event.rpc_id;
+          if (sid && sid === sessionIdRef2.current && rpcId) {
+            setMessages(prev => prev.map(m =>
+              (m.meta as { requestId?: string } | undefined)?.requestId === rpcId
+                ? { ...m, seq: typeof event.seq === 'number' ? event.seq : Number(event.seq) }
+                : m
+            ));
+          }
+          break;
+        }
         case 'assistantTextDelta': {
           // Typewriter: open (or reuse) the streaming assistant bubble and
           // append the delta; the final assistantText replaces the content
@@ -9181,19 +10143,12 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           }
           break;
         case 'traceSnapshot': {
-          // 逐字节实时一致（开放回合快照流）：远端（手机/Web）发起的回合，
-          // 桌面以「重放会话历史」对齐——用户消息/思考/context 全在快照反映的
-          // 历史里。桌面本地回合走乐观渲染（sending 门已挡掉），零影响。
-          const snapSid: string | undefined = event.sessionId ?? event.session_id;
-          if (snapSid && snapSid === sessionIdRef2.current && !sendingRef.current) {
-            if (remoteResyncTimerRef.current == null) {
-              remoteResyncTimerRef.current = window.setTimeout(() => {
-                remoteResyncTimerRef.current = null;
-                const sid = sessionIdRef2.current;
-                if (sid && !sendingRef.current) void loadSessionMessages(sid);
-              }, 800);
-            }
-          }
+          // BUG-204: the idle/remote-turn chat replay moved to the independent
+          // `onEvent` fan-out subscriber (see the effect above the mode
+          // defaults). It must not also run here: when the execute turn slot
+          // IS armed this would double-fire the debounced reload. Local turns
+          // render optimistically via assistantText (the sending gate); this
+          // case is intentionally inert.
           break;
         }
         case 'toolCall': {
@@ -9203,21 +10158,41 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           closeThinkingBubble();
           const tname = event.name || 'tool';
           const cmd = toolCommandOf(event.input);
-          const tmid = addMessage('tool', cmd ? `🔧 ${tname}: ${cmd}` : `🔧 ${tname}...`, true, tname);
+          // Full-arguments fallback: terminal_*/mcp_* with no known display key show the full JSON (consistent
+          // with trajectory and history rebuild), no longer degrading to a bare tool name.
+          const args = toolArgsJson(event.input);
+          // WI-266: keep the UNCAPPED raw arguments for the node registry (the
+          // label's `args` is truncated at 2000 chars). String inputs are parsed
+          // then re-serialized; a non-JSON string is kept verbatim.
+          const rawInput = (() => {
+            try {
+              const parsed = typeof event.input === 'string' ? JSON.parse(event.input) : event.input;
+              return parsed && typeof parsed === 'object' ? JSON.stringify(parsed) : undefined;
+            } catch { return typeof event.input === 'string' ? event.input : undefined; }
+          })();
+          const tmid = addMessage('tool', cmd ? `🔧 ${tname}: ${cmd}` : args ? `🔧 ${tname}: ${args}` : `🔧 ${tname}...`, true, tname, undefined, rawInput);
           toolMsgIdRef.current[event.id || ''] = tmid;
           toolNameByIdRef.current[event.id || ''] = tname;
           const startedAt = Date.now();
           toolStartRef.current[event.id || ''] = startedAt;
           // WI-152: shell-type tools (bash/terminal_*) light the terminal entry icon while running.
           // WI-157: record the start time; the popover row shows a running stopwatch.
-          if (/^bash$|^terminal/.test(tname)) {
-            shellCallsRef.current.set(event.id || '', { cmd: cmd || tname, startedAt });
+          // 2026-10-26: only REAL commands get a row — bookkeeping calls
+          // (terminal_wait/kill/list carry no command) must not show up as
+          // bogus "terminal_wait" shell rows.
+          if (cmd && /^bash$|^terminal/.test(tname)) {
+            // The panel shows the full command (pre-wrap): restore the newlines that toolCommandOf flattened for the chat row.
+            shellCallsRef.current.set(event.id || '', { cmd: cmd.replace(/\\n/g, '\n'), startedAt });
             syncShellState();
           }
           // WI-91: subagent spawns render as nested activity rows.
           if (tname === 'subagent_spawn') {
             setMessages(prev => prev.map(m => m.id === tmid ? { ...m, isSubagent: true } : m));
           }
+          // WI-247: arm the delayed pending-approval re-alignment for this
+          // call — a lost `approvalRequested` relay recovers within ~1.5s
+          // instead of wedging the turn behind an invisible card.
+          armApprovalRecovery();
           break;
         }
         case 'toolResult': {
@@ -9329,7 +10304,8 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           setLastPlan(event.plan || null);
           setPlanApproved(false);
           setPlanPhase('planning');
-          setPlanPanelOpen(true);
+          setPanelTab('plan');
+          setPanelOpen(true);
           break;
         case 'planReviewDecided':
           // Any surface's decision (or a timeout) closes the card everywhere.
@@ -9501,12 +10477,17 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
   };
 
+  // WI-266: subscribe to node-registry changes so live tool rows re-resolve
+  // their contribution nodes when a plugin installs/uninstalls (the registry is
+  // module-level mutable state; React would not otherwise re-render on it).
+  useSyncExternalStore(subscribeConversationNodes, conversationNodesVersion);
+
   // Group messages into display items: assistant tool-call lines become tool cards,
   // and a directly-following tool-result message ("✓ …"/"✗ …") is attached to the
   // card as its execution result — one card shows command + result together.
   type CodingDisplay =
     | { key: string; type: 'msg'; message: Message }
-    | { key: string; type: 'tool'; tool: string; result?: string; ok?: boolean | null; streaming: boolean; isSubagent?: boolean; durationMsTool?: number }
+    | { key: string; type: 'tool'; tool: string; result?: string; ok?: boolean | null; streaming: boolean; isSubagent?: boolean; durationMsTool?: number; toolName?: string; toolInput?: string; meta?: unknown }
     | { key: string; type: 'step'; thinking: Message[]; items: CodingDisplay[] };
   const displayItems = useMemo<CodingDisplay[]>(() => {
     const items: CodingDisplay[] = [];
@@ -9525,10 +10506,10 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     // quirk (missing Done / out-of-order Start) must never leave an early row
     // shimmering after later steps already ran.
     let lastThinkId: string | null = null;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'thinking') { lastThinkId = messages[i].id; break; }
+    for (let i = displayMessages.length - 1; i >= 0; i--) {
+      if (displayMessages[i].role === 'thinking') { lastThinkId = displayMessages[i].id; break; }
     }
-    for (const m of messages) {
+    for (const m of displayMessages) {
       if (m.role === 'user') {
         flushStep();
         // History rows: display_pieces splits one user message into a text
@@ -9578,7 +10559,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
         if (!step) step = { key: `step-${m.id}`, thinking: [], items: [] };
         for (const s of splitAssistantContent(m.content || '')) {
           if (s.kind === 'tool') {
-            step.items.push({ key: `${m.id}#t${n++}`, type: 'tool', tool: s.text, streaming: !!m.streaming, isSubagent: m.isSubagent, durationMsTool: m.durationMsTool });
+            step.items.push({ key: `${m.id}#t${n++}`, type: 'tool', tool: s.text, streaming: !!m.streaming, isSubagent: m.isSubagent, durationMsTool: m.durationMsTool, toolName: m.toolName, toolInput: m.toolInput, meta: m.meta });
           } else {
             step.items.push({ key: `${m.id}#p${n++}`, type: 'msg', message: { ...m, content: s.text } });
           }
@@ -9598,6 +10579,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
             key: `${m.id}#t${n++}`, type: 'tool', tool: content,
             result: m.result, ok: m.ok, streaming: !!m.streaming,
             isSubagent: m.isSubagent, durationMsTool: m.durationMsTool,
+            toolName: m.toolName, toolInput: m.toolInput, meta: m.meta,
           });
           continue;
         }
@@ -9610,11 +10592,17 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           last.ok = lead[1] === '✓';
           last.streaming = !!m.streaming;
           last.durationMsTool = m.durationMsTool ?? last.durationMsTool;
+          // WI-266: presentation meta arrives on the tool/result message — carry
+          // it (and any input/name) onto the card so the registry can render it.
+          last.meta = m.meta ?? last.meta;
+          last.toolInput = m.toolInput ?? last.toolInput;
+          last.toolName = m.toolName ?? last.toolName;
         } else {
           step.items.push({
             key: `${m.id}#t${n++}`, type: 'tool', tool: content,
             result: m.result, ok: m.ok, streaming: !!m.streaming,
             isSubagent: m.isSubagent, durationMsTool: m.durationMsTool,
+            toolName: m.toolName, toolInput: m.toolInput, meta: m.meta,
           });
         }
         continue;
@@ -9625,7 +10613,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
     }
     flushStep();
     return items;
-  }, [messages]);
+  }, [displayMessages]);
 
   // Turn folding (iOS parity): every user message starts a turn (same semantics as
   // the Trajectory's TURN x); earlier turns collapse to a one-line summary by default, and the last
@@ -9864,10 +10852,25 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           </div>
         );
       }
+      // WI-266: live Chat consumes the same node registry as trajectory replay.
+      // A hit renders the contribution node beneath a header-only ToolRow (the
+      // raw result is suppressed so it is not shown twice); a miss keeps the
+      // default ToolRow byte-for-byte. Subagent rows returned earlier; client
+      // feedback rows carry no meta.ui / matching toolName → null → unchanged.
+      const node = renderToolNode({
+        toolName: item.toolName || toolNameOf(item.tool),
+        input: item.toolInput,
+        output: item.result,
+        ok: item.ok,
+        meta: item.meta,
+        sessionId: sessionIdRef2.current || undefined,
+        surface: 'live',
+      });
       return (
         <div key={item.key} className="message tool">
           <div className="bubble">
-            <ToolRow content={item.tool} result={item.result} ok={item.ok} streaming={item.streaming} collapsible onOpenDiff={openReviewFile} durationMs={item.durationMsTool} />
+            <ToolRow content={item.tool} result={node ? undefined : item.result} ok={item.ok} streaming={item.streaming} collapsible onOpenDiff={openReviewFile} durationMs={item.durationMsTool} />
+            {node}
             {item.streaming && <span className="cursor-blink">|</span>}
           </div>
         </div>
@@ -9941,7 +10944,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           {/* File-change summary sits ABOVE the meta row; duration and
               token spend share the timestamp row. */}
           {summaryFiles && summaryFiles.length > 0 && (
-            <TurnFileSummary files={summaryFiles} onOpen={openReviewFile} />
+            <TurnFileSummary files={summaryFiles} onOpen={openReviewFile} onOpenExternal={openFileExternally} />
           )}
           {m.role === 'user' && (
             <button
@@ -10002,15 +11005,15 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
   // (live and replayed history share the same `## TODO` text shape), honoring
   // the todoHideUpTo stale-todo watermark above.
   const latestTodo = useMemo(() => {
-    for (let i = messages.length - 1; i >= todoHideUpTo; i--) {
-      const m = messages[i];
+    for (let i = displayMessages.length - 1; i >= todoHideUpTo; i--) {
+      const m = displayMessages[i];
       if (m.role === 'tool' && m.result && /todo/i.test(m.content)) {
         const parsed = parseTodoState(m.result);
         if (parsed) return parsed;
       }
     }
     return null;
-  }, [messages, todoHideUpTo]);
+  }, [displayMessages, todoHideUpTo]);
   const [todoOpen, setTodoOpen] = useState(false);
   const todoDone = latestTodo?.items.filter(i => i.done).length ?? 0;
   const todoTotal = latestTodo?.items.length ?? 0;
@@ -10040,10 +11043,6 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           <div className="coding-view-switch" role="tablist">
             <button type="button" role="tab" aria-selected={view === 'chat'} className={view === 'chat' ? 'active' : ''} onClick={() => setView('chat')}>{t('coding.sessionTab')}</button>
             <button type="button" role="tab" aria-selected={view === 'trajectory'} className={view === 'trajectory' ? 'active' : ''} onClick={() => setView('trajectory')}>{t('coding.trajectoryTab')}</button>
-            {lastPlan && (
-              <button type="button" className={planPanelOpen ? 'active' : ''} aria-label="plan-panel" aria-pressed={planPanelOpen}
-                onClick={() => setPlanPanelOpen(o => !o)}>📄 Plan</button>
-            )}
           </div>
 
           {/* Model & reasoning selectors live in the composer's control row. */}
@@ -10056,6 +11055,27 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
             cwd={workspaces.find(w => w.id === activeWorkspaceId)?.path ?? null}
             onError={setErrorMsg}
           />
+          {/* Far-right corner: PERSISTENT side-panel toggle. Hide keeps
+              every open tab; show restores the previous tab when still valid
+              (plan needs lastPlan, file needs a doc), else the panel opens in
+              its empty state. */}
+          <button
+            type="button"
+            className={`tools-btn panel-toggle-btn${panelOpen ? ' open' : ''}`}
+            aria-label="plan-panel"
+            aria-pressed={panelOpen}
+            title={t('coding.panelToggle')}
+            onClick={() => {
+              if (panelOpen) { setPanelOpen(false); return; }
+              const tab = panelTab === 'file'
+                ? (panelDocs.length ? 'file' : 'plan')
+                : (lastPlan ? 'plan' : 'file');
+              setPanelTab(tab);
+              setPanelOpen(true);
+            }}
+          >
+            <span dangerouslySetInnerHTML={{ __html: PANEL_TOGGLE_ICON }} />
+          </button>
         </div>
       )}
       {/* Workspace instructions banner (same file set as the model context) */}
@@ -10121,7 +11141,10 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
             <p>{stagedChat ? t('coding.emptyChat') : t('coding.empty')}</p>
           </div>
         )}
-        {turnGroups.map((tg, gi) => {
+        {/* New Task screen: transcript rows are structurally impossible —
+            even if a stale buffer (archive projection, adoption, an in-flight
+            load) ever feeds displayMessages, the hero screen stays clean. */}
+        {!isNewTask && turnGroups.map((tg, gi) => {
           const isLast = gi === turnGroups.length - 1;
           const renderTurnItem = (item: CodingDisplay) => {
             if (item.type === 'step') {
@@ -10323,28 +11346,20 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
               <PlanReviewCard
                 plan={planReview.plan}
                 currentPreset={permissionPresetRef.current}
-                onApplyPreset={(preset) => {
-                  // Approve + apply: the preset write lands BEFORE the plan
-                  // decision so execution starts under the chosen mode; a
-                  // failed write is logged but never blocks the approval.
+                onApprove={(preset) => {
+                  // The preset rides the decision itself (plan.reviewDecision
+                  // `preset` param): the host applies it atomically with the
+                  // approval — no write-before-decision race, no silent
+                  // planning-phase rejection. Only after the decision
+                  // resolves is the composer picker synced to the (now
+                  // ledger-backed) mode.
                   const sid = sessionIdRef2.current!;
-                  window.starriver
-                    .setPermissionPreset(sid, preset)
-                    .catch((e) => console.error('[Coding] setPermissionPreset (plan approval) failed:', e))
+                  return window.starriver
+                    .planReviewDecision(sid, planReview.requestId, true, undefined, preset)
                     .then(() => {
-                      // The card's pick is now the engine's truth — sync the
-                      // composer picker so the UI can't advertise a broader
-                      // mode than the ledger holds (2026-10-14: the picker
-                      // kept showing 完全访问 while the card's 标准 write had
-                      // confined the session to workspace-write; the model
-                      // read that from the runtime context and every
-                      // out-of-workspace edit failed with sandbox confine).
                       setPermissionPresetState(preset);
                       permissionPresetRef.current = preset;
                       setPlanPhase('executing');
-                      window.starriver
-                        .planReviewDecision(sid, planReview.requestId, true)
-                        .catch((e) => console.error('[Coding] planReviewDecision failed:', e));
                     });
                 }}
                 onDecide={(feedback) => {
@@ -10450,7 +11465,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
               </>
             );
           })()}
-          leadingControls={(terminals.length > 0 || shellBusy) ? (
+          leadingControls={(workspaceTerminals.length > 0 || shellBusy) ? (
             <button type="button" className="composer-terminals-btn" aria-label="background-terminals"
               title={t('coding.terminalsTitle')} onClick={() => setTerminalsOpen(o => !o)}
               dangerouslySetInnerHTML={{ __html: TERMINAL_ICON }} />
@@ -10461,11 +11476,16 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           // letting the user re-pick the approval mode for later turns (WI-144); during planning it stays locked to Manual.
           permissionLocked={!stagedChat && mode === 'plan' && planPhase === 'planning'}
           onPermissionPresetChange={stagedChat ? undefined : (m) => {
+            // Optimistic label; reverted if the ledger rejects the write so
+            // the picker never advertises a mode the engine doesn't hold.
+            const previous = permissionPresetRef.current;
             setPermissionPresetState(m);
             permissionPresetRef.current = m;
             if (sessionIdRef2.current) {
               return window.starriver.setPermissionPreset(sessionIdRef2.current, m).catch((e) => {
                 console.error('[Coding] setPermissionPreset failed:', e);
+                setPermissionPresetState(previous);
+                permissionPresetRef.current = previous;
                 throw e;
               });
             }
@@ -10507,19 +11527,23 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
           } : null}
         />
         {/* WI-150: background terminals popover — hangs off the composer, above
-            the input bar; lists start time + live elapsed per terminal. */}
-        {terminalsOpen && (terminals.length > 0 || shellBusy) && (
+            the input bar; lists what each terminal runs (command + purpose),
+            its owning session, start time + live elapsed. Workspace-scoped:
+            only terminals started in this workspace (unknown-origin rows
+            still show). */}
+        {terminalsOpen && (workspaceTerminals.length > 0 || shellBusy) && (
           <div className="terminals-popover" data-testid="terminals-panel">
             <div className="terminals-head">
               <span>{t('coding.terminalsTitle')}</span>
-              <span className="terminals-count">{terminals.length + (shellBusy ? shellCmds.length : 0)}</span>
+              <span className="terminals-count">{workspaceTerminals.length + (shellBusy ? shellCmds.length : 0)}</span>
             </div>
+            <TerminalsTableHead />
             {/* WI-152: running bash command (one-shot process, not a PTY); since WI-157 shows start time + running stopwatch. */}
             {shellCmds.map((entry, i) => (
               <ShellCmdRow key={`shell-${i}`} entry={entry} />
             ))}
-            {terminals.map(term => (
-              <TerminalRow key={term.id} term={term} onKill={() => {
+            {workspaceTerminals.map(term => (
+              <TerminalRow key={term.id} term={term} sessionTitle={sessionTitleOf(term.ownerSessionId)} onKill={() => {
                 window.starriver.killTerminal?.(term.id)
                   .then(() => setTerminals(prev => prev.filter(x => x.id !== term.id)))
                   .catch(() => {});
@@ -10565,25 +11589,20 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
         <div className="traj-scroll"><TrajectoryView sessionId={activeSessionId} /></div>
       )}
       </div>
-      {/* Right: side panel — two tabs over one resizable shell. Plan: the
-          exit_plan_mode markdown, kept after approval as an execution
-          reference (auto-opens on planReviewRequested). 审查: a turn's changed
-          file opened as a diff from the changed-files card. */}
-      {inSession && (reviewFile || (lastPlan && planPanelOpen)) && (() => {
+      {/* Right: side panel — a multi-document viewer over one resizable shell.
+          Plan: the exit_plan_mode markdown, kept after approval as an
+          execution reference (auto-opens on planReviewRequested). 审查: a
+          turn's changed files open as diff tabs — several at once, each tab
+          closable, the whole panel hideable WITHOUT dropping tabs (the
+          toolbar button brings it back), and the body zooms via the footer
+          −/%/+ control (Ctrl/Cmd ±/0, Ctrl/Cmd+wheel). */}
+      {inSession && panelOpen && (() => {
         const showPlanTab = !!lastPlan;
         const active: 'plan' | 'file' =
-          panelTab === 'file' && reviewFile ? 'file' : reviewFile && !showPlanTab ? 'file' : 'plan';
-        const closeActive = () => {
-          if (active === 'file') {
-            setReviewFile(null);
-            if (!(planPanelOpen && lastPlan)) setPanelTab('plan');
-          } else {
-            setPlanPanelOpen(false);
-            if (reviewFile) setPanelTab('file');
-          }
-        };
+          panelTab === 'file' && activeDoc ? 'file' : activeDoc && !showPlanTab ? 'file' : 'plan';
+        const hasContent = !!(activeDoc || lastPlan);
         return (
-          <div className="plan-panel" style={{ width: planWidth }}>
+          <div className="plan-panel" style={{ width: planWidth, ['--panel-zoom' as string]: String(panelZoom) } as React.CSSProperties}>
             <div className="plan-panel-resizer" onMouseDown={planOnMouseDown} />
             <div className="plan-panel-head">
               <div className="plan-panel-tabs">
@@ -10599,18 +11618,24 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
                     </span>
                   </button>
                 )}
-                {reviewFile && (
-                  <button
-                    type="button"
-                    className={`plan-panel-tab${active === 'file' ? ' active' : ''}`}
-                    title={reviewFile.path}
-                    onClick={() => setPanelTab('file')}
+                {panelDocs.map(d => (
+                  <div
+                    key={d.id}
+                    className={`plan-panel-tab plan-panel-doc-tab${active === 'file' && d.id === activeDocId ? ' active' : ''}`}
+                    title={d.path}
+                    onClick={() => { setPanelTab('file'); setActiveDocId(d.id); }}
                   >
-                    {reviewFile.path.split('/').pop()}
-                  </button>
-                )}
+                    <span className="plan-panel-tab-label">{d.path.split('/').pop()}</span>
+                    <span
+                      className="plan-panel-tab-close"
+                      aria-label={`close-doc-${d.path}`}
+                      title={t('common.close')}
+                      onClick={(e) => { e.stopPropagation(); closePanelDoc(d.id); }}
+                    >✕</span>
+                  </div>
+                ))}
               </div>
-              {active === 'file' && reviewFile && (
+              {active === 'file' && activeDoc && (
                 <button
                   type="button"
                   className="plan-panel-fs"
@@ -10619,25 +11644,41 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
                   onClick={() => setDiffFull(true)}
                 >⤢</button>
               )}
-              <button type="button" className="plan-panel-close" aria-label="close-plan-panel" onClick={closeActive}>✕</button>
+              <button type="button" className="plan-panel-close" aria-label="close-plan-panel" title={t('coding.panelHide')} onClick={() => setPanelOpen(false)}>✕</button>
             </div>
-            <div className="plan-panel-body">
-              {active === 'file' && reviewFile ? (
-                <DiffView text={reviewFile.text} maxLines={1000000} />
+            <div className="plan-panel-body" ref={panelBodyRef}>
+              {!hasContent ? (
+                /* Persistent toggle: the panel can be opened with nothing in
+                   it — tell the user how documents get in here. */
+                <div className="panel-doc-empty">{t('coding.panelEmpty')}</div>
+              ) : active === 'file' && activeDoc ? (
+                isDiffContent(activeDoc.text) ? (
+                  <DiffView text={activeDoc.text} maxLines={1000000} />
+                ) : activeDoc.text.trim() ? (
+                  /* Non-diff content still gets shown (plain pre), never a blank tab. */
+                  <pre className="panel-doc-plain">{activeDoc.text}</pre>
+                ) : (
+                  <div className="panel-doc-empty">{t('coding.panelEmptyDiff')}</div>
+                )
               ) : (
                 <MarkdownContent source={lastPlan || ''} />
               )}
+            </div>
+            <div className="plan-panel-foot">
+              <button type="button" className="panel-zoom-btn" aria-label="panel-zoom-out" title={t('coding.panelZoomOut')} onClick={() => zoomPanel(-1)}>−</button>
+              <button type="button" className="panel-zoom-level" aria-label="panel-zoom-reset" title={t('coding.panelZoomReset')} onClick={resetPanelZoom}>{Math.round(panelZoom * 100)}%</button>
+              <button type="button" className="panel-zoom-btn" aria-label="panel-zoom-in" title={t('coding.panelZoomIn')} onClick={() => zoomPanel(1)}>+</button>
             </div>
           </div>
         );
       })()}
       {/* Fullscreen diff viewer: the whole change in one scrollable surface;
           click backdrop / ✕ / Esc to close. */}
-      {diffFull && reviewFile && (
+      {diffFull && activeDoc && (
         <div className="diff-fullscreen" onClick={() => setDiffFull(false)}>
           <div className="diff-fullscreen-card" onClick={(e) => e.stopPropagation()}>
             <div className="diff-fullscreen-head">
-              <span className="diff-fullscreen-path" title={reviewFile.path}>{reviewFile.path}</span>
+              <span className="diff-fullscreen-path" title={activeDoc.path}>{activeDoc.path}</span>
               <button
                 type="button"
                 className="diff-fullscreen-close"
@@ -10647,7 +11688,7 @@ export function CodingView({ debugEnabled }: { debugEnabled: boolean }) {
               >✕</button>
             </div>
             <div className="diff-fullscreen-body">
-              <DiffView text={reviewFile.text} maxLines={1000000} />
+              <DiffView text={activeDoc.text} maxLines={1000000} />
             </div>
           </div>
         </div>
@@ -10763,9 +11804,15 @@ interface WorkspaceCtx {
   /** CodingView registers a reset for view-local per-session flags (isolation toggle). */
   registerIsolationReset: (fn: (() => void) | null) => void;
   archiveSession: (sessionId: string) => Promise<void>;
+  /** Tasks-section rows (Conversations / Scheduled runs): hard delete after the sidebar
+   *  confirmation modal. Mirrors archiveSession's active-session contract. */
+  handleDeleteSession: (sessionId: string) => Promise<void>;
   handleUnarchive: (sessionId: string) => Promise<void>;
   handleRenameSession: (sessionId: string) => Promise<void>;
   handleRenameSubmit: (workspaceId: string) => Promise<void>;
+  /** Pin-to-top toggle: pinned workspaces sort first (newest pin on top);
+   *  the backend owns the order, the provider refetches after the write. */
+  handleTogglePin: (workspaceId: string) => Promise<void>;
   handleCreateWorkspace: (path: string) => Promise<void>;
   handleDeleteWorkspace: (workspaceId: string, e: React.MouseEvent) => void;
   handleConfirmDelete: () => Promise<void>;
@@ -10859,8 +11906,16 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     try { viewNotifierRef.current?.(text, kind); } catch { /* view raced unmount */ }
   }, []);
 
+  // BUG-P14: overlapping refetches (every pin/rename/delete triggers one)
+  // can settle out of order; without a sequence guard a slow OLD snapshot
+  // lands last and silently erases a newer pin. Only the newest call wins.
+  const wsLoadSeq = useRef(0);
   const loadWorkspaces = useCallback(async () => {
-    try { setWorkspaces(await window.starriver.listWorkspaces()); } catch (e) { console.error(e); }
+    const seq = ++wsLoadSeq.current;
+    try {
+      const list = await window.starriver.listWorkspaces();
+      if (seq === wsLoadSeq.current) setWorkspaces(list);
+    } catch (e) { console.error(e); }
   }, []);
 
   const loadSessions = useCallback(async () => {
@@ -10888,6 +11943,37 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       setWorkspaces(prev => prev.map(w => w.id === workspaceId ? { ...w, title } : w));
     } catch (e) { showError('Failed to rename workspace'); }
   }, [renameValue, showError]);
+
+  // BUG-P23: serialize pin writes per workspace. Rapid successive toggles
+  // otherwise race in flight (daemon/LAN): an older request can land after a
+  // newer one and leave the host diverged from the user's newest intent.
+  const pinChainRef = useRef<Record<string, Promise<void>>>({});
+  // Pin-to-top: flip the stamp optimistically (a fresh pin hoists to the
+  // top immediately), then let the authoritative refetch settle the full
+  // order — pinned first, newest pin on top; unpin falls back to created_at.
+  const handleTogglePin = useCallback(async (workspaceId: string) => {
+    const target = workspaces.find(w => w.id === workspaceId);
+    if (!target) return;
+    const pinned = target.pinnedAt == null;
+    setWorkspaces(prev => {
+      const next = prev.map(w => w.id === workspaceId ? { ...w, pinnedAt: pinned ? Date.now() : null } : w);
+      if (!pinned) return next;
+      const row = next.find(w => w.id === workspaceId);
+      return row ? [row, ...next.filter(w => w.id !== workspaceId)] : next;
+    });
+    const prevChain = pinChainRef.current[workspaceId] ?? Promise.resolve();
+    const run = prevChain.catch(() => {}).then(async () => {
+      try {
+        await window.starriver.pinWorkspace(workspaceId, pinned);
+        await loadWorkspaces();
+      } catch (e) {
+        showError(t('workspace.pinFailed'));
+        await loadWorkspaces();
+      }
+    });
+    pinChainRef.current[workspaceId] = run;
+    await run;
+  }, [workspaces, loadWorkspaces, showError, t]);
 
   const activateWorkspace = useCallback(async (workspaceId: string) => {
     await window.starriver.setActiveWorkspace(workspaceId, CODING_AGENT_NAME);
@@ -11022,6 +12108,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   // Start a new conversation inside a workspace. If that workspace isn't the
   // active one, activate it first — otherwise the click silently no-ops.
   const requestNewConversation = useCallback(async (workspaceId: string) => {
+    try {
+      window.starriver.appendDiag?.(JSON.stringify({
+        t: new Date().toISOString(), what: 'requestNewConversation',
+        workspaceId, activeWorkspaceId, activeSessionId,
+      }));
+    } catch { /* diagnostics */ }
     if (activeWorkspaceId !== workspaceId) {
       try {
         await activateWorkspace(workspaceId);
@@ -11042,6 +12134,18 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     try { await window.starriver.archiveSession(sessionId); } catch { return; }
     await loadSessions();
   }, [activeSessionId, setActiveSessionId, loadSessions]);
+
+  // Tasks-section delete (Conversations / Scheduled runs rows): hard delete after the sidebar
+  // confirmation modal. Same active-session contract as archive — deleting the
+  // open session clears the stream via CodingView's sync effect.
+  const handleDeleteSession = useCallback(async (sessionId: string) => {
+    if (activeSessionId === sessionId) setActiveSessionId('');
+    try {
+      await window.starriver.deleteSession(sessionId);
+      notifyView(`🗑 ${t('thread.deleted')}`, 'delete');
+      await loadSessions();
+    } catch (e) { showError(t('thread.deleteFailed')); }
+  }, [activeSessionId, setActiveSessionId, loadSessions, notifyView, showError, t]);
 
   // Click an archived row (or the modal's restore) → back to the default list.
   const handleUnarchive = useCallback(async (sessionId: string) => {
@@ -11085,10 +12189,24 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     return () => off?.();
   }, [loadWorkspaces, loadSessions]);
 
+  // Diagnostics: route every EXTERNAL open through a stack-capturing wrapper —
+  // the 2026-11-01 flip-back (session re-opens ~2-16s after New Task with no
+  // adoption/shield log) must name its caller.
+  const setActiveSessionIdTraced = useCallback((id: string) => {
+    try {
+      const stack = (new Error().stack || '')
+        .split('\n').slice(2, 7).map((s) => s.trim().replace(/^at /, '')).join(' | ');
+      window.starriver.appendDiag?.(JSON.stringify({
+        t: new Date().toISOString(), what: 'setActiveSessionId', id, stack,
+      }));
+    } catch { /* diagnostics must never break the app */ }
+    setActiveSessionId(id);
+  }, []);
+
   const value: WorkspaceCtx = {
     workspaces, sessions, archivedSessions,
     activeWorkspaceId, setActiveWorkspaceId,
-    activeSessionId, setActiveSessionId,
+    activeSessionId, setActiveSessionId: setActiveSessionIdTraced,
     collapsedWorkspaces,
     archivedOpenKeys, toggleArchivedGroup,
     renamingWorkspace, setRenamingWorkspace, renameValue, setRenameValue,
@@ -11096,8 +12214,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     showNewWorkspace, setShowNewWorkspace, newWorkspacePath, setNewWorkspacePath,
     confirmDeleteWorkspace, setConfirmDeleteWorkspace,
     loadSessions, toggleWorkspace, activateWorkspace, requestNewConversation, archiveSession,
+    handleDeleteSession,
     runningSessionIds, refreshRunningSessions,
-    handleUnarchive, handleRenameSession, handleRenameSubmit, handleCreateWorkspace,
+    handleUnarchive, handleRenameSession, handleRenameSubmit, handleTogglePin, handleCreateWorkspace,
     handleDeleteWorkspace, handleConfirmDelete,
     newConvSeq, wsError, showError, registerNotifier, registerIsolationReset, isolationResetRef,
   };
@@ -11129,6 +12248,9 @@ export function WorkspaceSection({ onOpenCoding }: { onOpenCoding: () => void })
   }, [ws.sessions]);
   // Row label: real title → owning task's name → generic fallback.
   const sessionLabel = (s: SessionInfo) => s.title || taskRuns.get(s.id) || 'Chat';
+  // Tasks-section delete: the row's trash button only arms this id; the actual
+  // session.delete fires from the confirmation modal below (destructive).
+  const [confirmDeleteSession, setConfirmDeleteSession] = useState<string | null>(null);
   // Folder fold state for the Tasks / Ungrouped sections (same interaction as
   // the workspace groups above).
   const [foldedFolders, setFoldedFolders] = useState<Record<string, boolean>>({});
@@ -11186,8 +12308,28 @@ export function WorkspaceSection({ onOpenCoding }: { onOpenCoding: () => void })
                         {w.title}
                       </span>
                     )}
+                    {w.pinnedAt != null && (
+                      <span className="sb-ws-pin-badge" role="img" aria-label={t('workspace.pinnedState')}>
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M12 17v5" />
+                          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                        </svg>
+                      </span>
+                    )}
                   </div>
                   <div className="sb-ws-actions">
+                    <button
+                      className={`sb-ws-icon-btn sb-ws-pin${w.pinnedAt != null ? ' is-pinned' : ''}`}
+                      onClick={(e) => { e.stopPropagation(); void ws.handleTogglePin(w.id); }}
+                      onMouseDown={(e) => e.preventDefault()}
+                      aria-pressed={w.pinnedAt != null}
+                      data-tip={t(w.pinnedAt != null ? 'workspace.unpin' : 'workspace.pin')}
+                      aria-label={t(w.pinnedAt != null ? 'workspace.unpin' : 'workspace.pin')}>
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M12 17v5" />
+                        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                      </svg>
+                    </button>
                     <button
                       className="sb-ws-icon-btn"
                       onClick={(e) => {
@@ -11296,23 +12438,21 @@ export function WorkspaceSection({ onOpenCoding }: { onOpenCoding: () => void })
           })}
 
 
-          {/* Sessions whose workspace was deleted stay on disk and remain
-              recoverable regardless of archived state: restore re-homes into
-              the active workspace when one exists, else unarchives only (the
-              row stays visible in this group either way). */}
+          {/* Sessions whose workspace was deleted stay on disk. Per the delete
+              dialog's contract ("its sessions are hidden from the sidebar"),
+              ACTIVE sessions of a removed workspace stop rendering —
+              re-registering the original directory re-groups them again
+              (workspace id == canonical path). Archived ones stay reachable
+              here for unarchive / re-home (the modal's other promise). */}
           {(() => {
             const orphanWorkspaces = new Set(
-              [...ws.sessions, ...ws.archivedSessions]
+              ws.archivedSessions
                 .filter(s => s.workspaceId && !ws.workspaces.some(w => w.id === s.workspaceId))
                 .map(s => s.workspaceId as string),
             );
-            const archivedOrphans = ws.archivedSessions.filter(s => s.workspaceId && orphanWorkspaces.has(s.workspaceId) && !ws.sessions.some(x => x.id === s.id));
-            const orphans: { id: string; title: string; archived: boolean }[] = [
-              ...ws.sessions
-                .filter(s => s.workspaceId && !ws.workspaces.some(w => w.id === s.workspaceId))
-                .map(s => ({ id: s.id, title: s.title || 'Coding task', archived: false })),
-              ...archivedOrphans.map(s => ({ id: s.id, title: s.title || 'Coding task', archived: true })),
-            ];
+            const orphans: { id: string; title: string }[] = ws.archivedSessions
+              .filter(s => s.workspaceId && orphanWorkspaces.has(s.workspaceId))
+              .map(s => ({ id: s.id, title: s.title || 'Coding task' }));
             if (orphans.length === 0) return null;
             const candidate = ws.activeWorkspaceId ?? ws.workspaces[0]?.id;
             // The target must still exist — attaching to a stale id dies on
@@ -11339,7 +12479,9 @@ export function WorkspaceSection({ onOpenCoding }: { onOpenCoding: () => void })
                 {!foldedFolders.ungrouped && orphans.map(s => (
                   <div key={s.id} className="coding-session-row sb-ws-archived-row sb-ws-ungrouped-row" data-tip={s.title}>
                     <span className="sb-ws-session-name">
-                      {s.archived ? '📦 ' : ''}{s.title}
+                      {/* Every orphan here is archived (active ones stay hidden
+                          per the delete-workspace contract). */}
+                      📦 {s.title}
                     </span>
                     <button
                       className="sb-ws-icon-btn"
@@ -11360,10 +12502,14 @@ export function WorkspaceSection({ onOpenCoding }: { onOpenCoding: () => void })
               stamp; legacy ungrouped rows fall back to chat). */}
           {(() => {
             const ungrouped = ws.sessions.filter(s => !s.workspaceId);
-            // WI-152: scheduled-run 分组 —— run_history 投影命中,或会话自带
-            // scheduled origin 戳;旧会话(记录已滚出)按任务名兜底(标题在
-            // 创建时被精确盖为任务名)。
+            // WI-152: scheduled-run grouping — a run_history projection hit, or the session carries its own
+            // scheduled origin stamp; old sessions (records rolled out) fall back to the task name (the title was
+            // stamped to exactly the task name at creation).
             const taskNames = new Set(Array.from(taskRuns.values()));
+            // Plugin platform P2: plugin task runs (origin=plugin:*) are already excluded host-side from
+            // session.list by default — they are not chats and do not enter the sidebar. The P1
+            // "plugin tasks" grouping is removed accordingly; audit goes through pluginTask.list /
+            // session.list?origin=plugin:<name> (explicit, not silent).
             const isRun = (s: SessionInfo) =>
               taskRuns.has(s.id) || s.origin === 'scheduled' || (!!s.title && taskNames.has(s.title));
             const chats = ungrouped.filter(s => !isRun(s));
@@ -11391,6 +12537,18 @@ export function WorkspaceSection({ onOpenCoding }: { onOpenCoding: () => void })
                         <span className="sb-run-dot" data-tip={t('scheduled.runningTip')} aria-label={t('scheduled.runningTip')} />
                       )}
                       <span className="sb-ws-session-name">{sessionLabel(s)}</span>
+                      {/* Delete affordance for both Tasks folders (chats +
+                          scheduled runs). Disabled while a run is live — an
+                          in-flight session must not be deleted under the
+                          stream; stop the run first, then delete. */}
+                      <button
+                        className="sb-ws-icon-btn"
+                        disabled={ws.runningSessionIds.has(s.id)}
+                        onClick={(e) => { e.stopPropagation(); setConfirmDeleteSession(s.id); }}
+                        aria-label={t('common.delete')}
+                        data-tip={t('common.delete')}>
+                        <span dangerouslySetInnerHTML={{ __html: ICON_TRASH }} />
+                      </button>
                     </div>
                   </div>
                 ))}
@@ -11445,24 +12603,47 @@ export function WorkspaceSection({ onOpenCoding }: { onOpenCoding: () => void })
           onCancel={() => ws.setConfirmDeleteWorkspace(null)}
         />
       )}
+
+      {/* Tasks-row delete confirmation: names the target session, then hard
+          deletes (session.delete) — no undo. */}
+      {confirmDeleteSession && (() => {
+        const target = ws.sessions.find(s => s.id === confirmDeleteSession);
+        return (
+          <div className="modal-overlay" onClick={() => setConfirmDeleteSession(null)}>
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-title">{t('thread.deleteSidebarTitle')}</div>
+              <div className="modal-body">{t('thread.deleteSidebarBody', { name: target ? sessionLabel(target) : '' })}</div>
+              <div className="modal-actions">
+                <button className="modal-btn" onClick={() => setConfirmDeleteSession(null)}>{t('common.cancel')}</button>
+                <button
+                  className="modal-btn danger"
+                  data-testid="confirm-delete-session"
+                  onClick={() => { const id = confirmDeleteSession; setConfirmDeleteSession(null); if (id) void ws.handleDeleteSession(id); }}>
+                  {t('coding.delete')}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
 
 
-/* ─── 界面定时锁（Scheduled UI Lock）───
- * 每日锁定期 + 每次随机 10 位字母数字口令的自律型锁屏。锁屏层只是
- * fixed 覆盖层：下方应用树保持挂载，daemon 会话与事件流不受影响
- * （"锁屏期间会话继续运行"）。纯逻辑见 ./uiLock；日程持久化在
- * localStorage（starriver.uiLock），tick 时重读；设置弹窗点「确定」会派发
- * UI_LOCK_APPLY_EVENT 立即重读生效（见 useUiLock）。
- * 定位是"继续使用的刻意摩擦"，不是安全边界：口令展示在锁屏上，
- * DevTools 移除覆盖层不在防御范围。 */
+/* ─── Scheduled UI Lock ───
+ * A self-discipline lock screen with a daily lock window + a random 10-char alphanumeric passcode each time. The lock layer is only a
+ * fixed overlay: the app tree underneath stays mounted, and daemon sessions and the event stream are unaffected
+ * ("sessions keep running while locked"). Pure logic lives in ./uiLock; the schedule is persisted in
+ * localStorage (starriver.uiLock) and re-read on tick; clicking OK in the settings dialog dispatches
+ * UI_LOCK_APPLY_EVENT to re-read and apply immediately (see useUiLock).
+ * It is positioned as "deliberate friction to continue using", not a security boundary: the passcode is shown on the lock screen,
+ * and removing the overlay via DevTools is out of scope for defense. */
 
-/** useUiLock：挂载即判定 + 15s tick + 聚焦/可见性补判定（休眠唤醒追上）。
- *  解锁记忆（unlockedOccurrence）持久化到 localStorage：跨启动生效——
- *  当天（同一 occurrence）解锁过就不再锁；日程变更或设置里重新点
- *  「确定」（UI_LOCK_APPLY_EVENT）时清除，重新武装。 */
+/** useUiLock: decide on mount + 15s tick + focus/visibility re-check (catch up after sleep/wake).
+ *  The unlock memory (unlockedOccurrence) is persisted to localStorage and survives restarts —
+ *  once unlocked for the day (same occurrence) it does not re-lock; it is cleared on a schedule change or re-clicking
+ *  OK in settings (UI_LOCK_APPLY_EVENT), re-arming. */
 function useUiLock(): { locked: boolean; code: string; start: string; end: string; unlock: () => void } {
   const [locked, setLocked] = useState(false);
   const [code, setCode] = useState('');
@@ -11470,11 +12651,11 @@ function useUiLock(): { locked: boolean; code: string; start: string; end: strin
     const s = loadUiLockSchedule();
     return { start: s.start, end: s.end };
   });
-  // 已解锁的 occurrence（本窗口内不再重锁）；当前口令所属 occurrence。
-  // 初值取持久化标记（undefined = 尚未从 localStorage 初始化的哨兵）。
+  // The unlocked occurrence (no re-lock within this window); the occurrence the current passcode belongs to.
+  // Initial value from the persisted marker (undefined = sentinel for not-yet-initialized from localStorage).
   const unlockedOccRef = useRef<string | null | undefined>(undefined);
   const currentOccRef = useRef<string | null>(null);
-  // null = 尚未读到过日程（首帧不清解锁记忆，否则持久化标记会被误清）。
+  // null = no schedule read yet (do not clear unlock memory on the first frame, else the persisted marker would be wrongly cleared).
   const lastScheduleRef = useRef<string | null>(null);
 
   const tick = useCallback(() => {
@@ -11484,7 +12665,7 @@ function useUiLock(): { locked: boolean; code: string; start: string; end: strin
     const changed = lastScheduleRef.current !== null && sig !== lastScheduleRef.current;
     lastScheduleRef.current = sig;
     if (changed) {
-      // 日程变更（设置里点「确定」/外部改动）：清空解锁记忆（含持久化），按新日程重新评估。
+      // Schedule change (OK in settings / external edit): clear unlock memory (including persisted), re-evaluate against the new schedule.
       unlockedOccRef.current = null;
       saveUiLockUnlockedOccurrence(null);
       currentOccRef.current = null;
@@ -11505,8 +12686,8 @@ function useUiLock(): { locked: boolean; code: string; start: string; end: strin
     const id = window.setInterval(tick, LOCK_TICK_MS);
     const catchUp = () => tick();
     const applyNow = () => {
-      // 「确定」= 重新设置/重新武装：清除已解锁标记（含持久化）后立即重判，
-      // 当前处于窗口内则立刻锁屏。
+      // OK = reconfigure / re-arm: clear the unlocked marker (including persisted) then re-decide immediately,
+      // locking right away if currently inside the window.
       unlockedOccRef.current = null;
       saveUiLockUnlockedOccurrence(null);
       tick();
@@ -11592,25 +12773,25 @@ export function LockOverlay({ code, start, end, onUnlock }: {
   );
 }
 
-/** App 三条返回路径（checking / error / shell 替换 / 主 shell）末尾统一挂载；
- *  未锁定时渲染 null，锁定时覆盖全屏。 */
+/** Mounted uniformly at the end of the App's return paths (checking / error / shell replacement / main shell);
+ *  renders null when unlocked, covers the full screen when locked. */
 export function UiLockGate() {
   const lock = useUiLock();
   if (!lock.locked) return null;
   return <LockOverlay code={lock.code} start={lock.start} end={lock.end} onUnlock={lock.unlock} />;
 }
 
-/** 定时锁配置：启用开关 + 起止时间 — macOS 惯例的草稿-确认模式。
- *  修改只更新本地草稿；点「确定」校验通过才持久化，并派发
- *  UI_LOCK_APPLY_EVENT 让 useUiLock 立即重判（当前处于锁定期内即刻锁屏，
- *  否则按日程在进入窗口时锁定）。无效/相同时间行内报错且不落库；
- *  Esc / 关闭按钮放弃草稿。挂在侧栏左下角锁形按钮弹出的 UiLockDialog 中。 */
+/** Scheduled-lock config: enable switch + start/end time — the macOS draft-then-confirm convention.
+ *  Edits only update the local draft; clicking OK persists only after validation passes, and dispatches
+ *  UI_LOCK_APPLY_EVENT so useUiLock re-decides immediately (locks at once if currently inside the lock window,
+ *  otherwise locks on entering the window per the schedule). Invalid/identical times show an inline error and are not persisted;
+ *  Esc / the close button discards the draft. Lives in the UiLockDialog opened by the sidebar bottom-left lock button. */
 export function UiLockScheduleSection() {
   const { t } = useI18n();
   const [schedule, setSchedule] = useState<UiLockSchedule>(() => {
     const s = loadUiLockSchedule();
-    // 兜底：本地存储可能被外部改坏 — 坏日程（start===end 等）回到默认，
-    // 让用户从已知状态重新配置。
+    // Fallback: local storage may be corrupted externally — a bad schedule (start===end etc.) falls back to the default,
+    // letting the user reconfigure from a known state.
     return s.start === s.end ? { ...DEFAULT_UI_LOCK_SCHEDULE } : s;
   });
   const [errKey, setErrKey] = useState<string | null>(null);
@@ -11731,6 +12912,388 @@ const copyBtn: React.CSSProperties = {
   padding: '4px 10px', border: '1px solid var(--border-strong)', borderRadius: 6,
   background: 'var(--surface)', color: 'var(--text)', fontSize: 13, cursor: 'pointer',
 };
+
+/* ─── LAN chat (lan.* protocol family): instances on the LAN message each other ───
+ *  Opened by the sidebar bottom-left messages icon; instances auto-discovered (Rust lan_chat UDP beacon),
+ *  named by hostname; pick an instance to exchange text/images. Data goes through window.starriver.invoke
+ *  → lan.state / lan.messages / lan.send / lan.attachment / lan.markRead。 */
+
+interface LanPeer {
+  id: string;
+  hostname: string;
+  ip: string;
+  port: number;
+  lastSeenMs?: number;
+  online: boolean;
+}
+interface LanChatImageMeta { ref: string; mime: string; width: number; height: number; bytes: number; }
+interface LanChatMessage {
+  id: number;
+  dir: 'in' | 'out';
+  kind: 'text' | 'image';
+  text?: string;
+  image?: LanChatImageMeta;
+  tsMs: number;
+  status?: 'sending' | 'sent' | 'failed';
+}
+interface LanChatState {
+  enabled: boolean;
+  self?: { id: string; hostname: string; port: number; ip: string };
+  peers: LanPeer[];
+  conversations?: string[];
+  unread: Record<string, number>;
+  unreadTotal: number;
+}
+
+let lanInvokeSeq = 0;
+/** Generic protocol call over the raw IPC bridge (same envelope as preload's call()). */
+async function lanInvoke<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  const bridge = (window as any).starriver;
+  if (!bridge?.invoke) throw new Error('protocol invoke unavailable');
+  const request = { v: 1, id: `lan_${Date.now().toString(36)}_${++lanInvokeSeq}`, method, params };
+  const text = await bridge.invoke(JSON.stringify(request));
+  const response = JSON.parse(text);
+  if (!response.ok) {
+    const error = new Error(response.error?.message || `lan protocol error ${response.error?.code ?? ''}`);
+    (error as any).code = response.error?.code;
+    throw error;
+  }
+  return response.result as T;
+}
+
+/** Input acceptance cap, aligned with the host attachment store's
+ *  DEFAULT_MAX_IMAGE_BYTES (20 MiB). The downscale below bounds the wire
+ *  payload well under the LAN transport's 6 MiB body cap, so accepting larger
+ *  source files needs no transport change. Exported for regression tests. */
+export const LAN_CHAT_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+const LAN_CHAT_IMAGE_MAX_EDGE = 2000;
+/** Pick + downscale one image for sending: canvas-resize over 2000px edge,
+ *  re-encode JPEG when the payload is heavy. Throws 'too-large' over the cap. */
+async function lanChatImageFromFile(file: File | undefined | null): Promise<{ base64: string; mime: string } | null> {
+  if (!file) return null;
+  if (file.size > LAN_CHAT_IMAGE_MAX_BYTES) throw 'too-large';
+  let dataUrl = await fileToDataUrl(file);
+  let mime = (/^data:(image\/(?:png|jpeg|webp));/.exec(dataUrl)?.[1]) ?? 'image/png';
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = reject;
+    el.src = dataUrl;
+  });
+  const maxEdge = Math.max(img.width, img.height);
+  const heavy = dataUrl.length > 1.5 * 1024 * 1024;
+  if (maxEdge > LAN_CHAT_IMAGE_MAX_EDGE || heavy) {
+    const scale = Math.min(1, LAN_CHAT_IMAGE_MAX_EDGE / maxEdge);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    canvas.getContext('2d')?.drawImage(img, 0, 0, canvas.width, canvas.height);
+    dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    mime = 'image/jpeg';
+  }
+  return { base64: base64FromDataUrl(dataUrl), mime };
+}
+
+/** Sidebar-footer badge: unread total, cheap poll every 3s (both embedded and
+ *  daemon modes expose lan.state; a disabled service reports unreadTotal 0). */
+export function useLanChatUnread(): number {
+  const [unreadTotal, setUnreadTotal] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      lanInvoke<LanChatState>('lan.state')
+        .then((state) => { if (alive) setUnreadTotal(state?.unreadTotal ?? 0); })
+        .catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, 3000);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
+  return unreadTotal;
+}
+
+/** Messages mini-app dialog: left column instance list (hostname naming + online dot + unread count),
+ *  right column conversation (bubbles / data-URL images / input row). markRead + probe on open and on select. */
+export function LanChatDialog({ onClose }: { onClose: () => void }) {
+  const { t } = useI18n();
+  const [state, setState] = useState<LanChatState | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [messages, setMessages] = useState<LanChatMessage[]>([]);
+  const [peer, setPeer] = useState<LanPeer | null>(null);
+  const [input, setInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [searching, setSearching] = useState(true);
+  const [zoom, setZoom] = useState<string | null>(null);
+  const imageData = useRef<Map<string, string>>(new Map());
+  const [, bumpRender] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const lastIdRef = useRef<number>(0);
+  const refreshRef = useRef<() => void>(() => {});
+
+  // Discovery + unread: 3s poll.
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      lanInvoke<LanChatState>('lan.state')
+        .then((next) => {
+          if (!alive) return;
+          setState(next);
+          setSearching(false);
+          setSelected((current) => {
+            if (current) return current;
+            const first = next.peers?.[0]?.id ?? next.conversations?.[0] ?? null;
+            return first && first !== next.self?.id ? first : null;
+          });
+        })
+        .catch(() => { if (alive) setSearching(false); });
+    };
+    poll();
+    const timer = setInterval(poll, 3000);
+    return () => { alive = false; clearInterval(timer); };
+  }, []);
+
+  // Incremental history poll for the selected peer (sinceId → no repeated
+  // image base64 over the wire) + markRead.
+  useEffect(() => {
+    if (!selected) { setMessages([]); setPeer(null); return; }
+    let alive = true;
+    lastIdRef.current = 0;
+    setMessages([]);
+    const refresh = () => {
+      lanInvoke<{ messages: LanChatMessage[]; peer: LanPeer | null }>('lan.messages', { peerId: selected })
+        .then((result) => {
+          if (!alive) return;
+          setPeer(result.peer ?? null);
+          const incoming = result.messages ?? [];
+          setMessages((current) => {
+            if (incoming.length === 0) return current;
+            const knownLast = current.length > 0 ? current[current.length - 1].id : lastIdRef.current;
+            const fresh = incoming.filter((m) => m.id > Math.max(knownLast, 0));
+            const merged = fresh.length > 0 ? [...current, ...fresh] : current;
+            if (merged.length > 0) lastIdRef.current = merged[merged.length - 1].id;
+            return merged;
+          });
+          void lanInvoke('lan.markRead', { peerId: selected }).catch(() => {});
+        })
+        .catch(() => {});
+    };
+    refreshRef.current = refresh;
+    refresh();
+    const timer = setInterval(refresh, 1500);
+    return () => { alive = false; clearInterval(timer); };
+  }, [selected]);
+
+  // Resolve chat images (sha256 refs → data URLs) with a per-session cache.
+  useEffect(() => {
+    for (const message of messages) {
+      const ref = message.image?.ref;
+      if (!ref || imageData.current.has(ref)) continue;
+      lanInvoke<{ base64: string; mime: string }>('lan.attachment', { id: ref })
+        .then((att) => {
+          imageData.current.set(ref, `data:${att.mime};base64,${att.base64}`);
+          bumpRender((n) => n + 1);
+        })
+        .catch(() => {});
+    }
+  }, [messages]);
+
+  // Keep the conversation pinned to the bottom. (scrollTop assignment, not
+  // scrollTo — jsdom lacks Element.scrollTo and the assignment works everywhere.)
+  useEffect(() => {
+    const list = listRef.current;
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [messages, imageData.current.size]);
+
+  // Esc closes (dialog + zoom overlay).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (zoom) { setZoom(null); return; }
+      onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, zoom]);
+
+  const roster = useMemo(() => {
+    const entries: { id: string; hostname: string; sub: string; online: boolean; unread: number }[] = [];
+    const seen = new Set<string>();
+    for (const p of state?.peers ?? []) {
+      entries.push({ id: p.id, hostname: p.hostname || p.id.slice(0, 8), sub: `${p.ip}:${p.port}`, online: p.online, unread: state?.unread?.[p.id] ?? 0 });
+      seen.add(p.id);
+    }
+    for (const id of state?.conversations ?? []) {
+      if (seen.has(id) || id === state?.self?.id) continue;
+      entries.push({ id, hostname: id.length > 12 ? `${id.slice(0, 8)}…` : id, sub: t('lanChat.offline'), online: false, unread: state?.unread?.[id] ?? 0 });
+    }
+    entries.sort((a, b) => (a.online === b.online ? a.hostname.localeCompare(b.hostname) : a.online ? -1 : 1));
+    return entries;
+  }, [state, t]);
+
+  const sendText = async () => {
+    const text = input.trim();
+    if (!text || !selected || busy) return;
+    setInput('');
+    setBusy(true);
+    setError('');
+    try {
+      await lanInvoke('lan.send', { peerId: selected, kind: 'text', text });
+      refreshRef.current?.();
+    } catch (e: any) {
+      setError(e?.message || String(e));
+    }
+    setBusy(false);
+  };
+
+  const sendImage = async (file: File | undefined | null) => {
+    if (!file || !selected || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const image = await lanChatImageFromFile(file);
+      if (image) {
+        await lanInvoke('lan.send', { peerId: selected, kind: 'image', imageBase64: image.base64, mime: image.mime });
+        refreshRef.current?.();
+      }
+    } catch (e: any) {
+      setError(e === 'too-large' ? t('lanChat.imageTooLarge') : (e?.message || String(e)));
+    }
+    setBusy(false);
+  };
+
+  const selectedHostname = peer?.hostname || roster.find((r) => r.id === selected)?.hostname || (selected ? selected.slice(0, 8) : '');
+
+  return (
+    <div
+      style={{
+        position: 'fixed', inset: 0, background: 'var(--overlay-strong)',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000,
+      }}
+      onClick={onClose}
+    >
+      <div className="lan-chat-dialog" role="dialog" aria-modal="true" aria-label={t('lanChat.title')} onClick={(e) => e.stopPropagation()} data-testid="lan-chat-dialog">
+        <div className="lan-chat-header">
+          <h3 className="lan-chat-title">
+            <span style={{ display: 'inline-flex', color: 'var(--text-secondary)' }} dangerouslySetInnerHTML={{ __html: ICON_MESSAGE }} />
+            {t('lanChat.title')}
+          </h3>
+          <button type="button" className="lan-chat-close" onClick={onClose} aria-label={t('settings.close')}>✕</button>
+        </div>
+        {!state?.enabled ? (
+          <div className="lan-chat-disabled">{t('lanChat.notEnabled')}</div>
+        ) : (
+          <div className="lan-chat-body">
+            <div className="lan-chat-peer-list" data-testid="lan-chat-peers">
+              {state.self && (
+                <div className="lan-chat-self" title={`${state.self.ip}:${state.self.port}`}>
+                  <span className="lan-chat-self-label">{t('lanChat.self')}</span>
+                  <span className="lan-chat-self-name">{state.self.hostname}</span>
+                </div>
+              )}
+              {roster.length === 0 && (
+                <div className="lan-chat-empty" data-testid="lan-chat-empty">
+                  {searching ? t('lanChat.searching') : t('lanChat.empty')}
+                </div>
+              )}
+              {roster.map((entry) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  className={'lan-chat-peer-row' + (entry.id === selected ? ' active' : '')}
+                  onClick={() => setSelected(entry.id)}
+                  data-testid="lan-chat-peer"
+                >
+                  <span className={'lan-chat-dot' + (entry.online ? ' online' : '')} />
+                  <span className="lan-chat-peer-text">
+                    <span className="lan-chat-peer-name">{entry.hostname}</span>
+                    <span className="lan-chat-peer-sub">{entry.sub}</span>
+                  </span>
+                  {entry.unread > 0 && <span className="lan-chat-unread">{entry.unread > 99 ? '99+' : entry.unread}</span>}
+                </button>
+              ))}
+            </div>
+            <div className="lan-chat-conversation">
+              <div className="lan-chat-conv-header">
+                <span className="lan-chat-conv-name" data-testid="lan-chat-peer-title">{selectedHostname || t('lanChat.searching')}</span>
+                {peer && (
+                  <span className={'lan-chat-conv-status' + (peer.online ? ' online' : '')}>
+                    {peer.online ? t('lanChat.online') : t('lanChat.offline')}
+                  </span>
+                )}
+                <span className="lan-chat-conv-sub">{peer ? `${peer.ip}:${peer.port}` : ''}</span>
+              </div>
+              <div className="lan-chat-messages" ref={listRef} data-testid="lan-chat-messages">
+                {messages.map((message) => (
+                  <div key={message.id} className={`lan-chat-row ${message.dir}`}>
+                    <div className={`lan-chat-msg ${message.dir}` + (message.status === 'failed' ? ' failed' : '')}>
+                      {message.kind === 'text' && <span className="lan-chat-msg-text">{message.text}</span>}
+                      {message.kind === 'image' && message.image && (
+                        imageData.current.has(message.image.ref) ? (
+                          <img
+                            className="lan-chat-msg-image"
+                            src={imageData.current.get(message.image.ref)}
+                            alt=""
+                            style={{ maxWidth: 240, maxHeight: 200, borderRadius: 8, cursor: 'zoom-in', display: 'block' }}
+                            onClick={() => setZoom(imageData.current.get(message.image.ref) || null)}
+                          />
+                        ) : (
+                          <span className="lan-chat-msg-loading">…</span>
+                        )
+                      )}
+                      {message.status === 'failed' && <span className="lan-chat-msg-flag" title={t('lanChat.sendFailed')}>!</span>}
+                    </div>
+                    <div className="lan-chat-msg-time">
+                      {new Date(message.tsMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      {message.dir === 'out' && message.status === 'sending' ? ' · …' : ''}
+                    </div>
+                  </div>
+                ))}
+                {messages.length === 0 && selected && <div className="lan-chat-none">{t('lanChat.searching')}</div>}
+              </div>
+              <div className="lan-chat-composer">
+                <button
+                  type="button"
+                  className="lan-chat-attach"
+                  title={t('lanChat.attachImage')}
+                  aria-label={t('lanChat.attachImage')}
+                  onClick={() => fileRef.current?.click()}
+                >
+                  <span style={{ display: 'inline-flex' }} dangerouslySetInnerHTML={{ __html: ICON_MESSAGE_IMAGE }} />
+                </button>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  style={{ display: 'none' }}
+                  onChange={(e) => { void sendImage(e.target.files?.[0]); e.target.value = ''; }}
+                />
+                <input
+                  className="lan-chat-input"
+                  data-testid="lan-chat-input"
+                  value={input}
+                  placeholder={t('lanChat.placeholder')}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void sendText(); }}
+                />
+                <button type="button" className="lan-chat-send" data-testid="lan-chat-send" onClick={() => void sendText()} disabled={busy || !input.trim()}>
+                  {t('lanChat.send')}
+                </button>
+              </div>
+              {error && <div className="lan-chat-error" data-testid="lan-chat-error">{error}</div>}
+            </div>
+          </div>
+        )}
+        {zoom && (
+          <div className="lan-chat-imgzoom" onClick={() => setZoom(null)}>
+            <img src={zoom} alt="" />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 /* ─── Settings hot-update sections (WI-4: settings sections / model-provider
  *  config / plugin inventory — first consumers of settings.get/update) ─── */
@@ -12065,10 +13628,208 @@ export function SettingsModelsSection() {
   );
 }
 
+/** WI-264: plugin marketplaces — add a git source (its root `marketplace.json`
+ *  is the index), browse its plugins with installed state, and install through the
+ *  regular SHA-locked path. Adding an existing name refreshes it. Tolerates an
+ *  older preload without the marketplace methods (block renders empty). */
+export function PluginMarketplaceSection({ onInstalled }: { onInstalled?: () => void }) {
+  const { t } = useI18n();
+  const [markets, setMarkets] = useState<MarketplaceListing[] | null>(null);
+  const [url, setUrl] = useState('');
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // WI-269: re-clone marketplace caches whose lastRefreshAt is older than the
+  // configured TTL (default 24h; 0 = off). Fire-and-forget; offline failures keep
+  // the old cache and surface no error.
+  const refreshStaleMarkets = async (list: MarketplaceListing[]) => {
+    let ttlHours = 24;
+    try {
+      const settings: any = await window.starriver.getSettings?.();
+      const v = settings?.plugins?.marketplace_ttl_hours;
+      if (typeof v === 'number') ttlHours = v;
+    } catch { /* fall back to default */ }
+    if (ttlHours <= 0) return;
+    const nowSec = Date.now() / 1000;
+    const stale = list.filter((m) => !m.missing && (nowSec - Number(m.lastRefreshAt || 0)) > ttlHours * 3600);
+    if (stale.length === 0) return;
+    let changed = false;
+    await Promise.all(stale.map(async (m) => {
+      try { await window.starriver.marketplaceRefresh?.(m.name); changed = true; } catch { /* offline: keep old cache */ }
+    }));
+    if (changed) {
+      try { setMarkets((await window.starriver.marketplaceList?.()) ?? []); } catch { /* ignore */ }
+    }
+  };
+  const refresh = async () => {
+    const list = (await window.starriver.marketplaceList?.()) ?? [];
+    setMarkets(list);
+    void refreshStaleMarkets(list);
+  };
+  useEffect(() => {
+    refresh().catch((e) => setError(String(e?.message || e)));
+  }, []);
+
+  const fail = (e: any) => setError(String(e?.message || e));
+  const add = async (source: string) => {
+    const trimmed = source.trim();
+    if (!trimmed) return;
+    setBusy('add');
+    setError(null);
+    try {
+      await window.starriver.marketplaceAdd(trimmed);
+      setUrl('');
+      await refresh();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const remove = async (m: MarketplaceListing) => {
+    if (!window.confirm(t('plugins.marketplace.removeConfirm', { name: m.name }))) return;
+    setBusy(`remove:${m.name}`);
+    setError(null);
+    try {
+      setMarkets((await window.starriver.marketplaceRemove(m.name)) ?? []);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const install = async (m: MarketplaceListing, p: MarketplacePluginListing) => {
+    // Show the real source + the SHA the bits will be locked to — the index is
+    // upstream-controlled content, the confirm is the user's audit point.
+    const where = p.sourceKind === 'subdir' ? `${m.sourceUrl} (${p.source})` : p.source;
+    const sha = (m.resolvedSha || p.sha || '').slice(0, 7) || '—';
+    if (!window.confirm(t('plugins.marketplace.installConfirm', { name: p.name, where, sha }))) return;
+    setBusy(`install:${m.name}:${p.name}`);
+    setError(null);
+    try {
+      await window.starriver.marketplaceInstall(m.name, p.name);
+      await refresh();
+      await syncPluginTabs();
+      onInstalled?.();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** WI-269: one-click update of an installed marketplace plugin through the
+   *  shared two-phase flow (preview → confirm → apply); never silent. */
+  const updatePlugin = async (p: MarketplacePluginListing) => {
+    setBusy(`update:${p.name}`);
+    setError(null);
+    try {
+      const applied = await runPluginUpdateTwoPhase(p.name, t);
+      if (applied) { await refresh(); onInstalled?.(); }
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const muted: React.CSSProperties = { fontSize: 12, color: 'var(--text-muted)' };
+  return (
+    <div data-testid="plugin-marketplaces" style={{ marginBottom: 16 }}>
+      <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>{t('plugins.marketplace.title')}</div>
+      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8, lineHeight: 1.6 }}>
+        {t('plugins.marketplace.hint')}
+      </div>
+      <MarketplaceTtlSetting />
+      <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+        <input data-testid="marketplace-url" className="input" value={url} placeholder={t('plugins.marketplace.urlPlaceholder')}
+          onChange={(e) => setUrl(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') void add(url); }}
+          style={{ flex: 1, fontSize: 12 }} />
+        <button className="btn btn-secondary btn-small" data-testid="marketplace-add" disabled={busy !== null || !url.trim()}
+          style={{ fontSize: 12, padding: '3px 10px' }} onClick={() => add(url)}>{t('plugins.marketplace.add')}</button>
+      </div>
+      {error && <div data-testid="marketplace-error" role="alert" style={{ fontSize: 12, color: 'var(--danger)', marginBottom: 8 }}>{error}</div>}
+      {markets && markets.length === 0 && <div style={muted}>{t('plugins.marketplace.empty')}</div>}
+      {(markets ?? []).map((m) => (
+        <div key={m.name} data-testid={`marketplace-card-${m.name}`}
+          style={{ padding: '10px 12px', marginBottom: 8, borderRadius: 6, background: 'var(--bg-soft)', border: '1px solid var(--border)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontWeight: 600, fontSize: 13 }}>{m.name}</span>
+            <span title={m.resolvedSha} style={{ fontSize: 11, color: 'var(--text-muted)' }}>@ {(m.resolvedSha || '').slice(0, 7) || '—'}</span>
+            <span style={{ marginLeft: 'auto', ...muted }}>{t('plugins.marketplace.count', { count: m.pluginCount })}</span>
+            <button className="btn btn-secondary btn-small" data-testid={`marketplace-refresh-${m.name}`} disabled={busy !== null}
+              style={{ fontSize: 12, padding: '3px 10px' }} onClick={() => add(m.sourceUrl)}>{t('plugins.marketplace.refresh')}</button>
+            <button className="btn btn-secondary btn-small" data-testid={`marketplace-remove-${m.name}`} disabled={busy !== null}
+              style={{ fontSize: 12, padding: '3px 10px', color: 'var(--danger)' }} onClick={() => remove(m)}>{t('plugins.marketplace.remove')}</button>
+          </div>
+          {m.description && <div style={{ ...muted, marginTop: 4 }}>{m.description}</div>}
+          <div style={{ ...muted, fontSize: 11, marginTop: 2 }}>{m.sourceUrl}</div>
+          {m.missing && <div data-testid={`marketplace-missing-${m.name}`} style={{ fontSize: 12, color: 'var(--warning)', marginTop: 4 }}>{t('plugins.marketplace.missing')}</div>}
+          {m.plugins.map((p) => (
+            <div key={p.name} data-testid={`marketplace-plugin-${m.name}-${p.name}`}
+              style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', borderTop: '1px solid var(--border)', marginTop: 6 }}>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <span style={{ fontSize: 13 }}>{p.name}</span>
+                {p.installed && p.updateAvailable && (
+                  <span data-testid={`marketplace-update-badge-${p.name}`}
+                    style={{ fontSize: 11, color: 'var(--warning)', marginLeft: 6, border: '1px solid var(--warning)', borderRadius: 3, padding: '1px 5px' }}>
+                    {t('plugins.marketplace.updateAvailable')}
+                  </span>
+                )}
+                {p.version && <span style={{ fontSize: 11, color: 'var(--text-muted)', marginLeft: 4 }}>v{p.version}</span>}
+                {p.description && <div style={muted}>{p.description}</div>}
+                <div style={{ ...muted, fontSize: 11 }}>{p.sourceKind === 'subdir' ? p.source : hostOf(p.source)}</div>
+              </div>
+              {p.installed ? (
+                <>
+                  <span data-testid={`marketplace-installed-${p.name}`} title={p.installedSha ?? ''}
+                    style={{ fontSize: 11, color: 'var(--accent)', whiteSpace: 'nowrap' }}>
+                    {t('plugins.marketplace.installed')}{p.installedSha ? ` @ ${p.installedSha.slice(0, 7)}` : ''}
+                  </span>
+                  {p.updateAvailable && (
+                    <button className="btn btn-secondary btn-small" data-testid={`marketplace-update-${p.name}`} disabled={busy !== null}
+                      style={{ fontSize: 12, padding: '3px 10px', whiteSpace: 'nowrap', color: 'var(--warning)' }}
+                      onClick={() => updatePlugin(p)}>{t('plugins.marketplace.update')}</button>
+                  )}
+                </>
+              ) : (
+                <button className="btn btn-secondary btn-small" data-testid={`marketplace-install-${p.name}`} disabled={busy !== null}
+                  style={{ fontSize: 12, padding: '3px 10px', whiteSpace: 'nowrap' }} onClick={() => install(m, p)}>{t('plugins.marketplace.install')}</button>
+              )}
+            </div>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Host of an absolute git URL for display (`https://github.com/o/r.git` → `github.com/o/r`). */
+function hostOf(source: string): string {
+  try {
+    return new URL(source).host + new URL(source).pathname.replace(/\.git$/, '');
+  } catch {
+    return source.replace(/^git@([^:]+):/, '$1/').replace(/\.git$/, '');
+  }
+}
+
+/** Settings → Plugins: marketplace block on top, the installed list below
+ *  (reloaded whenever a marketplace install lands). */
+export function SettingsPluginsSection() {
+  const [installedVersion, setInstalledVersion] = useState(0);
+  return (
+    <div>
+      <PluginMarketplaceSection onInstalled={() => setInstalledVersion((v) => v + 1)} />
+      <InstalledPluginsSection key={installedVersion} />
+    </div>
+  );
+}
+
 /** Plugin inventory: installed plugins with their contributions (UI tabs,
  * permissions, skills) and uninstall — the read-mostly
- *  ui-settings plugin pane. Install/market stay in the Plugins tab. */
-export function SettingsPluginsSection() {
+ *  ui-settings plugin pane. */
+function InstalledPluginsSection() {
   const { t } = useI18n();
   const [plugins, setPlugins] = useState<PluginEntry[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -12087,6 +13848,20 @@ export function SettingsPluginsSection() {
       const list = await window.starriver.uninstallPlugin(p.name);
       setPlugins(list ?? []);
       await syncPluginTabs();
+    } catch (e: any) {
+      setLoadError(String(e?.message || e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** WI-261: two-phase update — dry-run preview (SHA pair + file summary),
+   *  confirm, then apply. Cancel leaves the install untouched. */
+  const update = async (p: PluginEntry) => {
+    setBusy(p.name);
+    try {
+      const applied = await runPluginUpdateTwoPhase(p.name, t);
+      if (applied) setPlugins((prev) => (prev ?? []).map((x) => (x.name === p.name ? applied : x)));
     } catch (e: any) {
       setLoadError(String(e?.message || e));
     } finally {
@@ -12120,7 +13895,10 @@ export function SettingsPluginsSection() {
             {p.version && <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>v{p.version}</span>}
             {p.ui && <span style={{ fontSize: 11, color: 'var(--accent)', background: 'var(--accent-soft)', borderRadius: 3, padding: '1px 5px' }}>UI</span>}
             <button className="btn btn-secondary btn-small" disabled={busy === p.name}
-              style={{ fontSize: 12, padding: '3px 10px', color: 'var(--danger)', marginLeft: 'auto' }}
+              style={{ fontSize: 12, padding: '3px 10px', marginLeft: 'auto' }}
+              onClick={() => update(p)}>{t('plugins.update')}</button>
+            <button className="btn btn-secondary btn-small" disabled={busy === p.name}
+              style={{ fontSize: 12, padding: '3px 10px', color: 'var(--danger)' }}
               onClick={() => uninstall(p)}>{t('plugins.uninstall')}</button>
           </div>
           {p.description && <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 4 }}>{p.description}</div>}
@@ -12145,6 +13923,7 @@ export function SettingsPluginsSection() {
           {(p.installedAt || p.installed_at) && (
             <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
               {t('plugins.installedAt')} {(p.installedAt || p.installed_at).slice(0, 10)}
+              {p.resolvedSha && <span title={p.resolvedSha}> @ {p.resolvedSha.slice(0, 7)}</span>}
             </div>
           )}
         </div>
@@ -12154,13 +13933,13 @@ export function SettingsPluginsSection() {
 }
 
 /** Subagent delegation (Settings → Coding): enable a template and bind its
-    child model (DSH authorize-selectable-child-models parity). An enabled
+    child model (reference authorize-selectable-child-models parity). An enabled
     template without a bound model runs the child on the calling agent's
     route. Self-fetching: reads the config and model registry on mount. */
-/** Xcode 风格的代码高亮配色面板(2026-10-04 方案:配色可配置)。
- *  仅浅色一组 × 11 个 token,平铺无折叠(dark 组保留默认值渲染,不在设置里编辑);
- *  色块即改即生效(applyCodeTokens 注入覆盖 style),
- *  与默认值不同的行显示 ↺ 单行还原;localStorage 持久化,无保存按钮。 */
+/** Xcode-style code-highlight palette panel (2026-10-04 design: configurable colors).
+ *  Only the light group × 11 tokens, flat with no folding (the dark group keeps default rendering, not editable in settings);
+ *  color swatches apply as you change them (applyCodeTokens injects an override style),
+ *  rows differing from the default show a ↺ single-row reset; persisted in localStorage, no save button. */
 const CODE_TOKEN_ROWS: Array<{ key: CodeTokenKey; label: string }> = [
   { key: 'comment', label: 'codeToken.comment' },
   { key: 'keyword', label: 'codeToken.keyword' },
@@ -12292,6 +14071,32 @@ export function SubagentDelegationSection() {
   );
 }
 
+/** Exit behavior: whether to also stop the background service (starriverd). Stored in desktop-prefs.json (main process
+ *  userData), not settings.yaml — this is the desktop app's own preference, unrelated to the protocol backend. */
+function SettingsDaemonSection() {
+  const { t } = useI18n();
+  const [stopOnQuit, setStopOnQuit] = useState<boolean | null>(null);
+  useEffect(() => {
+    Promise.resolve(window.starriver.getQuitStopsDaemon?.())
+      .then(setStopOnQuit)
+      .catch(() => setStopOnQuit(false));
+  }, []);
+  const toggle = () => {
+    const next = !(stopOnQuit ?? false);
+    setStopOnQuit(next);
+    Promise.resolve(window.starriver.setQuitStopsDaemon?.(next)).catch(() => {});
+  };
+  return (
+    <div style={{ marginBottom: 16 }}>
+      <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text)', marginBottom: 8 }}>{t('settings.quitStopsDaemon')}</div>
+      <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer' }}>
+        <input type="checkbox" checked={stopOnQuit ?? false} onChange={toggle} style={{ marginTop: 2 }} />
+        <span style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.6 }}>{t('settings.quitStopsDaemonHint')}</span>
+      </label>
+    </div>
+  );
+}
+
 export function SettingsDialog({ onClose }: {
   onClose: () => void;
 }) {
@@ -12341,6 +14146,7 @@ export function SettingsDialog({ onClose }: {
                   <option value="zh">{t('settings.chinese')}</option>
                 </select>
               </div>
+              <SettingsDaemonSection />
               {/* Theme picker removed (2026-10-05): Classic Gray is the only
                   supported theme for now; boot forces the default so a stale
                   saved pick can't stick with no picker to undo it. */}
@@ -12391,8 +14197,8 @@ function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** 定时锁配置对话框：侧栏左下角锁形按钮打开（独立入口，不再占用设置常规 tab）。
- *  macOS sheet 视觉：15px/600 标题 + 发丝分隔线，Esc 或 ✕ 关闭（放弃草稿）。 */
+/** Scheduled-lock config dialog: opened by the sidebar bottom-left lock button (a standalone entry, no longer a settings regular tab).
+ *  macOS sheet look: 15px/600 title + hairline divider, Esc or ✕ closes (discards the draft). */
 function UiLockDialog({ onClose }: { onClose: () => void }) {
   const { t } = useI18n();
   useEffect(() => {
@@ -12427,12 +14233,12 @@ const tabIcons: Record<string, string> = {
   skills: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>',
   models: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M14 10.4V5.6a1.3 1.3 0 0 0-.65-1.13l-5-2.87a1.3 1.3 0 0 0-1.3 0l-5 2.87A1.3 1.3 0 0 0 1.35 5.6v4.8a1.3 1.3 0 0 0 .65 1.13l5 2.87a1.3 1.3 0 0 0 1.3 0l5-2.87a1.3 1.3 0 0 0 .65-1.13z"/><path d="M2.2 4.8 8 8.05l5.8-3.25M8 8.05v6.1"/></svg>',
   settings: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>',
-  plugins: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M3 3h3.5a1.5 1.5 0 0 1 3 0H13v3.5a1.5 1.5 0 0 1 0 3V13H9.5a1.5 1.5 0 0 1-3 0H3V9.5a1.5 1.5 0 0 1 0-3z"/></svg>',
+  plugins: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5.8 2.2v3.3M10.2 2.2v3.3"/><path d="M4.4 5.5h7.2v1.9a3.6 3.6 0 0 1-7.2 0z"/><path d="M8 11.6v2.2"/></svg>',
   mcp: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="5" r="3"/><path d="M8 8v4M5.5 12h5M6 14h4"/></svg>',
   file: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 1.5h5.2L13 5.3v9.2H4z"/><path d="M9.2 1.5V5.3H13"/></svg>',
   scheduled: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 4.5V8l2 2M5 2l1 1.5M11 2L10 3.5M3.5 5.5L5 6.5"/></svg>',
   knowledge: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h3.5a1.5 1.5 0 0 1 3 0H14v10H2V3z"/><rect x="4" y="4" width="4" height="2" rx="0.5"/><path d="M6 5v4"/></svg>',
-  memory: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2"/><path d="M8 3v1.5M8 11.5V13M3 8h1.5M11.5 8H13M4.5 4.5l1 1M10.5 10.5l1 1M4.5 11.5l1-1M10.5 5.5l1-1"/></svg>',
+  memory: '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 1.8 14.2 5 8 8.2 1.8 5z"/><path d="M1.8 8.6 8 11.8l6.2-3.2"/><path d="M1.8 11.6 8 14.8l6.2-3.2"/></svg>',
   hooks: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"/><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-2.9a4 4 0 0 1 6.89-4.2"/><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"/></svg>',
 };
 
@@ -12732,20 +14538,22 @@ registerTab({ id: 'memory', labelKey: 'nav.memory', icon: tabIcons.memory, rende
 // Sidebar groups: Agent is the daily driver (tasks + schedules + the
 // workspace tree); Hub is capability management. Fixed order per group —
 // the registry's registration order is an implementation detail. Unknown
-// tabs (plugin contributions) append to Hub so they stay reachable.
+// tabs (plugin contributions) append to Agent — the daily-driver group —
+// so an installed plugin's tab is immediately visible without a group
+// switch (user request 2026-11-13; applies to every plugin).
 const SIDEBAR_GROUPS: Record<'agent' | 'hub', string[]> = {
   agent: ['coding', 'scheduled'],
   hub: ['models', 'skills', 'plugins', 'hooks', 'mcp', 'memory'],
 };
 
 export function SidebarNavItems({ tab, onNavigate, group = 'agent' }: { tab: TabId; onNavigate: (id: TabId) => void; group?: 'agent' | 'hub' }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const ws = useWorkspaces();
   const fixed = SIDEBAR_GROUPS[group];
-  // Hub appends only unknown tabs (plugin contributions) — the Agent group's
-  // fixed tabs never leak into the Hub list.
+  // Agent appends only unknown tabs (plugin contributions); each group shows
+  // its own fixed list — no fixed tab leaks across groups.
   const known = new Set([...SIDEBAR_GROUPS.agent, ...SIDEBAR_GROUPS.hub]);
-  const ids = group === 'hub'
+  const ids = group === 'agent'
     ? [...fixed, ...listTabs().map(item => item.id).filter(id => !known.has(id))]
     : fixed;
   return (
@@ -12758,7 +14566,14 @@ export function SidebarNavItems({ tab, onNavigate, group = 'agent' }: { tab: Tab
             key={item.id}
             className={`nav-item ${tab === item.id ? 'active' : ''}`}
             onClick={() => {
-              if (item.id === 'coding' && tab === 'coding') {
+              // New Task is the item's LABEL — every click must land on the New
+              // Task screen, including the first click from another tab. The
+              // old `tab === 'coding'` gate made the first click a bare tab
+              // switch: CodingView remounted and RESTORED the last
+              // conversation (2026-11-01 "New Task pops the old session", still
+              // reported after the resurrection fixes). Re-opening a past
+              // conversation stays available by clicking its sidebar row.
+              if (item.id === 'coding') {
                 if (ws.activeWorkspaceId) void ws.requestNewConversation(ws.activeWorkspaceId);
                 else ws.setActiveSessionId('');
               }
@@ -12766,7 +14581,8 @@ export function SidebarNavItems({ tab, onNavigate, group = 'agent' }: { tab: Tab
             }}
           >
             <span className="nav-icon" dangerouslySetInnerHTML={{ __html: item.icon || tabIcons[item.id] || "" }} />
-            {t(item.labelKey)}
+            {/* Plugin manifest labels (item.labels) win over the dictionary; both track the UI language. */}
+            {item.labels?.[lang] ?? t(item.labelKey)}
           </button>
         );
       })}
@@ -12789,8 +14605,11 @@ function App() {
   };
   const [showSettings, setShowSettings] = useState(false);
   const [showRemoteAccess, setShowRemoteAccess] = useState(false);
-  // 定时锁配置入口：侧栏左下角锁形按钮（手机图标左侧）
+  // Scheduled-lock config entry: sidebar bottom-left lock button (left of the phone icon)
   const [showUiLock, setShowUiLock] = useState(false);
+  // LAN chat (messages mini-app): opened by the sidebar bottom-left messages icon
+  const [showLanChat, setShowLanChat] = useState(false);
+  const lanUnread = useLanChatUnread();
   // API Debug is currently off with no toggle surface (the Settings → Coding
   // switch was removed); the plumbing stays so the panel can be re-wired.
   const [debugEnabled] = useState(false);
@@ -12893,8 +14712,23 @@ function App() {
             <span className="nav-icon" dangerouslySetInnerHTML={{ __html: tabIcons.settings || "" }} />
             {t('nav.settings')}
           </button>
-          {/* 锁形（定时锁）+ 手机（远程配对）成组紧邻贴右缘 — 用户反馈两图标不应分开 */}
+          {/* Lock (scheduled lock) + phone (remote pairing) grouped tight against the right edge — user feedback said the two icons should not be separated.
+              LAN chat 消息图标在最左，红点徽标显示未读总数。 */}
           <div className="sb-footer-icons">
+            <button
+              className="nav-item sb-footer-icon"
+              onClick={() => setShowLanChat(true)}
+              title={t('lanChat.title')}
+              aria-label={t('lanChat.title')}
+              data-testid="lan-chat-entry"
+            >
+              <span className="nav-icon" dangerouslySetInnerHTML={{ __html: ICON_MESSAGE }} />
+              {lanUnread > 0 && (
+                <span className="sb-footer-badge" data-testid="lan-chat-badge">
+                  {lanUnread > 99 ? '99+' : lanUnread}
+                </span>
+              )}
+            </button>
             <button
               className="nav-item sb-footer-icon"
               onClick={() => setShowUiLock(true)}
@@ -12919,9 +14753,14 @@ function App() {
         onMouseLeave={(e) => (e.target as HTMLElement).style.background = 'transparent'} />
       <main className="main-content" style={{ flex: 1, minWidth: 0, overflow: 'hidden' }}>
         {(() => {
+          // WI-263: plugin tabs render only inside the keep-alive container below —
+          // a tab that moves between parents remounts, which is exactly what
+          // keep-alive exists to prevent.
+          if (tab.startsWith('plugin:')) return null;
           const active = getTab(tab);
           return active ? active.render({ debugEnabled }) : null;
         })()}
+        <PluginTabKeepAlive activeId={tab.startsWith('plugin:') ? tab : null} debugEnabled={debugEnabled} />
       </main>
       {showSettings && (
         <SettingsDialog
@@ -12938,9 +14777,14 @@ function App() {
           onClose={() => setShowUiLock(false)}
         />
       )}
+      {showLanChat && (
+        <LanChatDialog
+          onClose={() => setShowLanChat(false)}
+        />
+      )}
     </div>
     <OpenSessionBridge setTab={setTab} />
-    {/* 定时锁覆盖层：最后挂载、fixed 全屏 — 覆盖一切但不卸载应用树（会话继续运行） */}
+    {/* Scheduled-lock overlay: mounted last, fixed full-screen — covers everything but does not unmount the app tree (sessions keep running) */}
     <UiLockGate />
     </WorkspaceProvider>
   );

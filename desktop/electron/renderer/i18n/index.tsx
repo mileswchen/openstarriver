@@ -41,12 +41,33 @@ function resolveKey(obj: any, key: string): string {
   return typeof current === 'string' ? current : key;
 }
 
+/**
+ * Translation-existence probe for non-React callers — e.g. the plugin host picks
+ * a sidebar label key at sync time, outside any component. Checks both
+ * dictionaries: the en/zh parity test guarantees identical key sets, so a key
+ * found in either locale resolves in both.
+ */
+export function hasTranslation(key: string): boolean {
+  return resolveKey(DICTS.en, key) !== key || resolveKey(DICTS.zh, key) !== key;
+}
+
+/** Non-React translation for callers outside the provider tree (e.g. the plugin
+ *  host's confirm dialogs). Resolves the stored/system language the same way
+ *  the provider does on first mount. */
+export function translate(key: string, vars?: Record<string, string | number>): string {
+  let text = resolveKey(DICTS[detectSystemLang()], key);
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) text = text.split(`{${k}}`).join(String(v));
+  }
+  return text;
+}
+
 export function I18nProvider({ children }: { children: React.ReactNode }) {
   const [lang, setLangRaw] = useState<Lang>(detectSystemLang);
 
-  // 2026-10-03 用户要求: <html lang> 随界面语言切换(zh → zh-CN)。字体解析经
-  // Electron CDP 探针实测与 lang 无关(styles.css --font 注释有证据),这里同步的
-  // 是语义语言标签——屏幕阅读器发音、连字符、翻译提示都依赖它。
+  // 2026-10-03 user request: <html lang> follows the UI language (zh → zh-CN). Font resolution was
+  // measured via an Electron CDP probe to be independent of lang (evidence in the styles.css --font comment); what is synced here
+  // is the semantic language tag — screen-reader pronunciation, hyphenation, and translation hints all depend on it.
   useEffect(() => {
     document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
   }, [lang]);

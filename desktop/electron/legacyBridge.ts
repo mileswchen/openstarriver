@@ -96,6 +96,11 @@ export const LEGACY_METHODS: Record<string, LegacySpec> = {
   },
   listSkillUsage: { method: 'skills.usage', params: ([limit]) => ({ limit }) },
   listRunningSessions: { method: 'sessions.running' },
+  // WI-252: plugin network kill switch (read when enabled omitted).
+  pluginNetPolicy: {
+    method: 'pluginTask.netPolicy',
+    params: ([plugin, enabled]) => (enabled === undefined ? { plugin } : { plugin, enabled }),
+  },
   listHooks: { method: 'hooks.list' },
   readHook: {
     method: 'hooks.read',
@@ -131,8 +136,19 @@ export const LEGACY_METHODS: Record<string, LegacySpec> = {
     result: (r) => r?.path,
   },
   listPlugins: { method: 'plugins.list' },
-  installPlugin: { method: 'plugins.install', params: ([sourceUrl]) => ({ source: sourceUrl }) },
+  installPlugin: { method: 'plugins.install', params: ([sourceUrl, dryRun]) => ({ source: sourceUrl, dryRun }) },
   uninstallPlugin: { method: 'plugins.uninstall', params: ([name]) => ({ name }) },
+  updatePlugin: { method: 'plugins.update', params: ([name, dryRun]) => ({ name, dryRun }) },
+  // WI-268: trusted plugin signing keys (explicit user trust store).
+  pluginTrustList: { method: 'plugins.trust.list' },
+  pluginTrustAdd: { method: 'plugins.trust.add', params: ([publicKey, label]) => ({ publicKey, label }) },
+  pluginTrustRemove: { method: 'plugins.trust.remove', params: ([publicKey]) => ({ publicKey }) },
+  // WI-264: plugin marketplaces (git repo whose root holds marketplace.json).
+  marketplaceAdd: { method: 'plugins.marketplaceAdd', params: ([url]) => ({ url }) },
+  marketplaceList: { method: 'plugins.marketplaceList' },
+  marketplaceRemove: { method: 'plugins.marketplaceRemove', params: ([name]) => ({ name }) },
+  marketplaceInstall: { method: 'plugins.marketplaceInstall', params: ([marketplace, plugin]) => ({ marketplace, plugin }) },
+  marketplaceRefresh: { method: 'plugins.marketplaceRefresh', params: ([name]) => ({ name }) },
   listModelProviders: { method: 'models.providers.list' },
   listModels: { method: 'models.list' },
   removeModel: { method: 'models.remove', params: ([id]) => ({ id }) },
@@ -198,6 +214,10 @@ export const LEGACY_METHODS: Record<string, LegacySpec> = {
   renameWorkspace: {
     method: 'workspaces.rename',
     params: ([workspaceId, title]) => ({ workspaceId, title }),
+  },
+  pinWorkspace: {
+    method: 'workspaces.pin',
+    params: ([workspaceId, pinned]) => ({ workspaceId, pinned }),
   },
   deleteWorkspace: {
     method: 'workspaces.delete',
@@ -326,6 +346,8 @@ export const LEGACY_METHODS: Record<string, LegacySpec> = {
   },
   listAllTaskRuns: { method: 'jobs.taskRuns' },
   getSessionTrace: { method: 'session.trace', params: ([sessionId]) => ({ sessionId }) },
+  getSessionArchive: { method: 'session.archiveTrace', params: ([sessionId]) => ({ sessionId }) },
+  getSessionArchiveMessages: { method: 'session.archiveMessages', params: ([sessionId]) => ({ sessionId }) },
   marketList: { method: 'market.list' },
   listConfigurableProviders: { method: 'configurableProviders.list' },
   listJobs: { method: 'jobs.list' },
@@ -377,6 +399,12 @@ export const LEGACY_METHODS: Record<string, LegacySpec> = {
   approve: {
     method: 'approval.respond',
     params: ([sessionId, allowed, remember]) => ({ sessionId, allowed, remember: remember ?? false }),
+  },
+  // WI-247: pending-approval reconstruction face — audit-log fold for UIs
+  // that missed the live `approvalRequested` relay.
+  pendingApprovalState: {
+    method: 'approval.pendingState',
+    params: ([sessionId]) => ({ sessionId }),
   },
   searchSessions: {
     method: 'session.search',

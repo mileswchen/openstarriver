@@ -50,8 +50,9 @@ pub struct HostRuntime {
     /// once per process, shared by both extraction pipelines, read out by
     /// `memory.status`.
     pub(crate) memory_budget: Arc<starriver_memory::TokenBudget>,
-    /// 逐字节实时一致（开放回合快照流）：per-session 投影世代
-    /// （compaction/fork/回滚 +1；客户端 epoch 不一致即全量重拉）。
+    /// Byte-for-byte live consistency (open-turn snapshot stream): per-session
+    /// projection generation (+1 on compaction/fork/rollback; a client epoch
+    /// mismatch triggers a full re-pull).
     pub(crate) trace_epochs: Arc<StdMutex<HashMap<String, u64>>>,
     pub(crate) runtime_handle: tokio::runtime::Handle,
     /// BUG-5: start_scheduler_tick idempotence guard.
@@ -60,6 +61,21 @@ pub struct HostRuntime {
     /// sessions; a repeated execute returns SESSION_BUSY, serializing
     /// concurrent commands from multiple clients.
     pub(crate) running_sessions: Arc<StdMutex<std::collections::HashSet<String>>>,
+    /// WI-256: per-run live event taps backing `pluginTask.subscribe`. Each
+    /// `plugin_task_run` retains a `resubscribe()` of the turn's broadcast so
+    /// a rebuilt plugin frame can re-attach mid-turn; entries are overwritten
+    /// per run and pruned lazily (subscribe/list) once the channel closes.
+    pub(crate) task_event_taps:
+        Arc<StdMutex<std::collections::HashMap<String, tokio::sync::broadcast::Receiver<serde_json::Value>>>>,
+    /// BUG-156: turn-end signals backing `session.waitTurn`.
+    pub(crate) turn_signals: Arc<TurnSignals>,
+    /// WI-249/BUG-205: boot approval-reconciliation completion gate. The
+    /// reconciliation runs in the background — it never blocks runtime
+    /// construction nor holds the inner lock (a full-log scan across every
+    /// session would otherwise serialize the UI's workspace/session listing).
+    /// `execute` awaits this before starting a turn, preserving the
+    /// "reconcile before anything can execute" invariant.
+    pub(crate) approval_reconciled: tokio::sync::watch::Receiver<bool>,
     /// Agent-scoped reasoning effort overrides ("off"|"low"|"high"|"max").
     /// Session-scoped (not persisted): absent entry = follow the provider's
     /// configured effort. Routes are registered per provider, so two agents
@@ -84,6 +100,9 @@ pub struct HostRuntime {
 struct SessionRunGuard {
     running: Arc<StdMutex<std::collections::HashSet<String>>>,
     session_id: Option<String>,
+    /// BUG-156: turn-end signal source — Drop bumps the counter and wakes
+    /// every `wait_turn` poller (cancel and early-exit paths included).
+    signals: Arc<TurnSignals>,
 }
 
 impl Drop for SessionRunGuard {
@@ -94,7 +113,48 @@ impl Drop for SessionRunGuard {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(session_id);
         }
+        // BUG-156: the slot just freed — wake wait_turn pollers. Dropping
+        // without a session_id (execute rejected before registration) is
+        // inert: nothing was observable as running.
+        self.signals.notify_turn_ended();
     }
+}
+
+/// BUG-156: turn-completion signals for `session.waitTurn`. A plain condvar
+/// + turn-end counter on purpose: protocol handlers run on the blocking
+/// pool (http_server dispatches via spawn_blocking), so the wait is a
+/// blocking std wait, not a future. Every turn end bumps the counter and
+/// notifies all; each waiter re-checks its own session against the running
+/// set, so a broadcast never misattributes completion.
+#[derive(Default)]
+pub(crate) struct TurnSignals {
+    /// Bumped once per turn end (any session).
+    state: StdMutex<u64>,
+    cv: std::sync::Condvar,
+}
+
+impl TurnSignals {
+    fn notify_turn_ended(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.cv.notify_all();
+    }
+}
+
+/// BUG-156: outcome of [`HostRuntime::wait_turn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitTurnOutcome {
+    /// The session had a running turn and it ended while we waited.
+    Completed,
+    /// D: the turn ended, but NOT successfully — a breaker/error/block/abort
+    /// terminated it (`turn/end` kind error/blocked/aborted/disposed). The
+    /// caller surfaces this as a blocker rather than a misleading "completed".
+    Failed,
+    /// The turn was still running when the deadline passed.
+    Timeout,
+    /// The session holds no input slot — the execute never started (or the
+    /// session is unknown). Mirrors the `sessions.running` absence the
+    /// headless drivers previously had to poll for.
+    NotRunning,
 }
 
 impl SessionRunGuard {
@@ -190,9 +250,9 @@ impl HostRuntime {
         // default_agent_options) instead of silently vanishing from the
         // model's vocabulary.
         let mcp_unavailable = Arc::new(crate::mcp_status_state::McpUnavailableServers::default());
-        let _ = plugin_ctx.provide::<crate::mcp_status_state::McpUnavailableServers>(
-            Arc::clone(&mcp_unavailable),
-        );
+        let _ = plugin_ctx.provide::<crate::mcp_status_state::McpUnavailableServers>(Arc::clone(
+            &mcp_unavailable,
+        ));
         // Attachment seam: register the default content-addressed store so
         // loop-side consumers resolve it via `ctx.require` (WI-6 seam conversion).
         {
@@ -442,6 +502,7 @@ impl HostRuntime {
         let memory_store = Arc::new(MemoryStore::new(memory_root, MemoryConfig::default()));
         let memory_budget = Arc::new(starriver_memory::TokenBudget::from_env());
         let trace_epochs = Arc::new(StdMutex::new(HashMap::new()));
+        let (approval_reconcile_tx, approval_reconciled) = tokio::sync::watch::channel(false);
         let runtime = Self {
             scheduler_tick_started: Default::default(),
             inner: Arc::new(Mutex::new(Some(RuntimeInner {
@@ -451,6 +512,7 @@ impl HostRuntime {
                 agent,
                 persistence,
                 host_store,
+                plugin_net: Arc::new(crate::plugin_net::PluginNetGuard::new()),
             }))),
             hub,
             provider_registry,
@@ -469,12 +531,41 @@ impl HostRuntime {
             trace_epochs,
             runtime_handle,
             running_sessions: Arc::new(StdMutex::new(std::collections::HashSet::new())),
+            task_event_taps: Arc::new(StdMutex::new(std::collections::HashMap::new())),
+            turn_signals: Arc::new(TurnSignals::default()),
+            approval_reconciled,
             subagent_tool_handle: Arc::new(StdMutex::new(None)),
         };
         // LLP §4.4: declare every configured provider in the kernel directory
         // and wire discovery even before any route is activated.
         runtime.register_llm_directory();
- // subagent parity: the in-process subagent driver tool.
+        // WI-249/BUG-205: boot reconciliation — close `approval/asked` pairs
+        // left dangling by the previous process. Backgrounded: the scan
+        // decompresses every session's full log, so it must NOT block runtime
+        // construction (the first workspace/session listing) nor hold the
+        // inner lock (which would serialize that listing — both list APIs lock
+        // inner). Clone the persistence handle under a brief lock, then scan
+        // lock-free. `execute` awaits `approval_reconciled` before any turn,
+        // preserving "reconcile before anything can execute".
+        {
+            let inner = runtime.inner.clone();
+            let handle = runtime.runtime_handle.clone();
+            handle.spawn(async move {
+                let persistence = {
+                    let l = inner.lock().await;
+                    match l.as_ref() {
+                        Some(inner) => inner.persistence.clone(),
+                        None => {
+                            let _ = approval_reconcile_tx.send(true);
+                            return;
+                        }
+                    }
+                };
+                crate::sessions::reconcile_dangling_approvals(&persistence).await;
+                let _ = approval_reconcile_tx.send(true);
+            });
+        }
+        // subagent parity: the in-process subagent driver tool.
         runtime.install_subagent_tool();
         // WI-67 user-questions: the agent can ask the user mid-run.
         runtime.install_question_tool();
@@ -506,7 +597,7 @@ impl HostRuntime {
     /// Register the `subagent_spawn` tool backed by an in-process driver:
     /// a fresh agent session runs the prompt under the template's bound model
     /// (settings `subagents:` namespace), or inherits the calling agent's
- /// route when the template binds none (parent-inheritance parity),
+    /// route when the template binds none (parent-inheritance parity),
     /// and returns its final text. Only enabled templates are advertised in
     /// the model-facing description and accepted at spawn time.
     pub fn install_subagent_tool(&self) {
@@ -546,7 +637,7 @@ impl HostRuntime {
                 let inner = Arc::clone(&inner);
                 let settings = Arc::clone(&settings);
                 Box::pin(async move {
- // Runtime gate mirrors the executor's check (two-layer
+                    // Runtime gate mirrors the executor's check (two-layer
                     // parity): settings may change between schema read and spawn.
                     let (bound_model, acp_agent) = {
                         let s = settings.read().unwrap();
@@ -582,7 +673,8 @@ impl HostRuntime {
                             .map(|result| {
                                 format!(
                                     "{} (stopReason: {})",
-                                    result.text.trim(), result.stop_reason
+                                    result.text.trim(),
+                                    result.stop_reason
                                 )
                             })
                             .map_err(|e| e.to_string())
@@ -597,7 +689,7 @@ impl HostRuntime {
                     let Some(kernel) = kernel else {
                         return Err("runtime unavailable".into());
                     };
- // parent-inheritance parity: an unbound template runs
+                    // parent-inheritance parity: an unbound template runs
                     // the child on the calling agent's live route instead of
                     // the preset placeholder.
                     let inherited = if bound_model.is_none() {
@@ -638,7 +730,6 @@ impl HostRuntime {
         let (template, prompt) = (template.to_string(), prompt.to_string());
         runtime.block_on(async move { spawner(template, prompt, None).await })
     }
-
 
     /// Re-register `subagent_spawn` after a delegation-config change: the
     /// model-facing description names the enabled templates, so the old
@@ -745,6 +836,7 @@ impl HostRuntime {
                     .map(|v| LlmVariantSettings {
                         id: v.id.clone(),
                         name: v.name.clone(),
+                        supports_vision: None,
                     })
                     .collect(),
                 default_model: e.default_model.clone(),
@@ -765,6 +857,52 @@ impl HostRuntime {
         self.runtime_handle.clone()
     }
 
+    /// Plugin platform P2: the shared subscription relay. Forwards a per-run
+    /// event broadcast as [`starriver_protocol::EventEnvelope`]s on `emit`
+    /// and returns the subscription id. Used by BOTH the `api_method`
+    /// streaming template and hand-written streaming specs (`pluginTask.run`)
+    /// so the two never diverge. With `emit = None` (caller did not
+    /// subscribe) the receiver is simply dropped — same semantics the inline
+    /// template always had.
+    pub fn spawn_event_relay(
+        &self,
+        mut receiver: tokio::sync::broadcast::Receiver<serde_json::Value>,
+        emit: Option<Arc<dyn Fn(starriver_protocol::EventEnvelope) + Send + Sync>>,
+    ) -> String {
+        let subscription = uuid::Uuid::new_v4().to_string();
+        if let Some(emit) = emit {
+            let runtime = self.runtime_handle();
+            let sub = subscription.clone();
+            runtime.spawn(async move {
+                let mut seq: u64 = 0;
+                loop {
+                    let event = match receiver.recv().await {
+                        Ok(event) => event,
+                        // Lagged means THIS consumer fell behind — the
+                        // receiver stays usable; exiting the loop here
+                        // silently starved the subscriber of its terminal
+                        // event (its execute hangs forever).
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    seq += 1;
+                    let event_type = event
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("event")
+                        .to_string();
+                    emit(starriver_protocol::EventEnvelope::new(
+                        sub.clone(),
+                        seq,
+                        event_type,
+                        event,
+                    ));
+                }
+            });
+        }
+        subscription
+    }
+
     /// Single-input-slot query: whether the session currently has a running
     /// task (fast-path check for the protocol `session.execute`; `execute`
     /// still falls back to an atomic insert internally).
@@ -773,6 +911,72 @@ impl HostRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(session_id)
+    }
+
+    /// BUG-156: block until the session's current turn ends, the deadline
+    /// passes, or the session turns out not to be running at all. The
+    /// completion check keys ONLY on the running set + turn-end counter —
+    /// never on the message list — so the race that plagued polling clients
+    /// (final message landing one poll before the turn leaves the running
+    /// set) cannot occur here: the set removal and the wake happen inside
+    /// the guard's Drop, atomically for every observer.
+    ///
+    /// Blocking on purpose: protocol handlers run on the blocking pool.
+    pub fn wait_turn(&self, session_id: &str, timeout: std::time::Duration) -> WaitTurnOutcome {
+        if !self.is_session_running(session_id) {
+            return WaitTurnOutcome::NotRunning;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self
+            .turn_signals
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return WaitTurnOutcome::Timeout;
+            }
+            // Sleep until the turn-end counter moves past the snapshot taken
+            // under the lock (a notify cannot be missed between the running
+            // check above and the wait: the Drop that flips the set also
+            // bumps this counter under the same wake protocol).
+            let snapshot = *guard;
+            // Re-check after snapshotting: the guard's Drop removes the sid
+            // from the set BEFORE bumping the counter, so a snapshot taken
+            // after a completed Drop must not enter the (unwakeable) sleep.
+            if !self.is_session_running(session_id) {
+                // D3: release the std guard BEFORE the blocking session read
+                // (classify spawns a thread + block_on the runtime lock).
+                drop(guard);
+                return self.classify_turn_end(session_id);
+            }
+            let (guard2, _wait_result) = self
+                .turn_signals
+                .cv
+                .wait_timeout_while(guard, deadline - now, |current| *current == snapshot)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = guard2;
+            if !self.is_session_running(session_id) {
+                drop(guard);
+                return self.classify_turn_end(session_id);
+            }
+        }
+    }
+
+    /// D3: classify a finished turn by its durable `turn/end` kind. A clean
+    /// completion (or max-tokens) is `Completed`; an error/block/abort/dispose
+    /// is `Failed` so callers report a blocker. When no `turn/end` is loadable
+    /// (unknown session / not yet durable) fall back to `Completed` — the
+    /// pre-D behavior — rather than spuriously failing a successful run.
+    fn classify_turn_end(&self, session_id: &str) -> WaitTurnOutcome {
+        match self.last_turn_end_reason(session_id) {
+            Some((kind, _)) => match kind.as_str() {
+                "completed" | "max-tokens" => WaitTurnOutcome::Completed,
+                _ => WaitTurnOutcome::Failed,
+            },
+            None => WaitTurnOutcome::Completed,
+        }
     }
 
     /// Profile `tools:` rendered to runtime tool names (`script:`/`mcp_` prefixed).
@@ -832,7 +1036,14 @@ impl HostRuntime {
         // the per-request lookup so secrets are never frozen into routes.
         let credential = Self::credential_ref_from(&entry.api_key);
         if gen_cfg.api_format == "anthropic" {
-            self.register_anthropic_route(&entry.id, &entry.base_url, &entry.api_key);
+            self.register_anthropic_route(
+                &entry.id,
+                &entry.base_url,
+                &entry.api_key,
+                reasoning_effort.clone(),
+                entry.context_window.map(|v| v as u64),
+                entry.max_tokens.map(|v| v as u64),
+            );
             return Ok(());
         }
         match (entry.model_type.as_str(), entry.provider_type.as_str()) {
@@ -943,7 +1154,15 @@ impl HostRuntime {
         }
     }
 
-    fn register_anthropic_route(&self, provider_id: &str, base_url: &str, api_key: &str) {
+    fn register_anthropic_route(
+        &self,
+        provider_id: &str,
+        base_url: &str,
+        api_key: &str,
+        reasoning_effort: Option<String>,
+        context_window: Option<u64>,
+        max_tokens: Option<u64>,
+    ) {
         let credential = Self::anthropic_credential_ref(api_key);
         let api_key_field = api_key.to_string();
         let resolver: starriver_llm_anthropic::CredentialResolver =
@@ -955,7 +1174,9 @@ impl HostRuntime {
                 base_url.to_string(),
                 credential,
             )
-            .with_credential_resolver(resolver);
+            .with_credential_resolver(resolver)
+            .with_reasoning_effort(reasoning_effort)
+            .with_model_defaults(context_window, max_tokens);
             inner.agent.register_provider_adapter(Arc::new(adapter));
         }
     }
@@ -1058,7 +1279,7 @@ impl HostRuntime {
 
     /// Register every configured provider into the kernel's configurable
     /// provider directory and wire up model discovery, so the configuration
- /// surface is visible even before a route is activated (: directory is
+    /// surface is visible even before a route is activated (: directory is
     /// the registry twin; zero routes still declare the catalog). Re-syncs are
     /// idempotent: previous directory/discovery handles are disposed first, so
     /// add/remove-model changes take effect without a restart.
@@ -1237,92 +1458,26 @@ impl HostRuntime {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    #[allow(unused_assignments)]
-    /// In-process memory of "this provider+model route rejects images",
-    /// written by probing the error keywords of an image-sending turn
-    /// (WI-152 S4: keyed per route and TTL-bounded; only consulted for routes
-    /// with NO vision declaration — a declared route is never flipped by a
-    /// runtime error, and the UI's supports_vision checkbox always wins).
-    fn text_only_providers(
-    ) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::SystemTime>> {
-        static SET: std::sync::OnceLock<
-            std::sync::Mutex<std::collections::HashMap<String, std::time::SystemTime>>,
-        > = std::sync::OnceLock::new();
-        SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-    }
-
-    /// Memory key for one provider+model route (WI-152 S4 granularity).
-    fn vision_memory_key(provider: &str, model: &str) -> String {
-        format!("{provider}/{model}")
-    }
-
-    /// Whether a recorded memory still counts (WI-152 S4 TTL; `0` = forever).
-    fn memory_entry_current(
-        recorded: std::time::SystemTime,
-        ttl_hours: u64,
-        now: std::time::SystemTime,
-    ) -> bool {
-        ttl_hours == 0
-            || now
-                .duration_since(recorded)
-                .map(|age| age < std::time::Duration::from_secs(ttl_hours * 3600))
-                .unwrap_or(true)
-    }
-
     fn active_provider_key(&self) -> String {
         self.debug_default_provider()
             .map(|p| p.to_string())
             .unwrap_or_else(|| "mock".into())
     }
 
-    /// Same lookup for an explicit provider+model route (the run's activated
- /// route). Fully automatic (WI-152 v2 — /`inputModalities`
-    /// semantics, no user setting):
-    /// 1. the built-in provider table decides for known providers;
-    /// 2. unknown providers default to supported, with the runtime error
-    ///    memory (TTL-bounded, provider+model keyed) as the only corrective.
-    pub fn active_model_supports_vision_for(&self, key: &str, model: &str) -> Option<bool> {
-        let ttl_hours = self
-            .settings
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .agent
-            .vision_error_memory_ttl_hours
-            .unwrap_or(168);
-        // WI-152: the built-in provider table decides and is never flipped by
-        // runtime errors.
-        if let Some(builtin) = crate::vision::builtin_vision(key) {
-            return Some(builtin);
-        }
-        // Undeclared custom endpoint: consult (and expire) the error memory.
-        let memory_key = Self::vision_memory_key(key, model);
-        let mut memory = Self::text_only_providers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match memory.get(&memory_key).copied() {
-            Some(recorded)
-                if Self::memory_entry_current(
-                    recorded,
-                    ttl_hours,
-                    std::time::SystemTime::now(),
-                ) =>
-            {
-                return Some(false);
-            }
-            Some(_) => {
-                memory.remove(&memory_key);
-            }
-            None => {}
-        }
-        None
-    }
-
-    /// The current model's image capability. `Some(false)`: declaration, the
-    /// built-in table, or (undeclared routes only) unexpired error memory
-    /// says text-only; `Some(true)`/`None`: treat as supported.
-    pub fn active_model_supports_vision(&self) -> Option<bool> {
-        let key = self.active_provider_key();
-        self.active_model_supports_vision_for(&key, "")
+    /// Per-model image-input declaration (per-model declaration): does this route's
+    /// variant declare itself text-only? `false` = undeclared or declared
+    /// vision — images ride the wire and the provider's own error is the
+    /// arbiter. Unknown providers/variants are permissive.
+    pub fn model_declares_text_only(&self, provider_id: &str, model_id: &str) -> bool {
+        let settings = self.settings.read().unwrap();
+        settings
+            .llm
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .and_then(|p| p.resolve_variant(model_id))
+            .and_then(|v| v.supports_vision)
+            == Some(false)
     }
 
     #[api_method("session.execute", permissions = ["session:execute"], streaming = true)]
@@ -1336,8 +1491,39 @@ impl HostRuntime {
         isolation: Option<bool>,
         agent_preset: Option<String>,
         permission_preset: Option<String>,
+        // WI-216: submitter correlation id — the client's optimistic echo
+        // retires when `UserMessageCommitted` echoes it back. Optional;
+        // host-generated runs omit it.
+        client_request_id: Option<String>,
+        // Plugin platform P1: creation-time origin marker for plugin-spawned
+        // background sessions. The renderer bridge stamps `plugin:<name>`
+        // from the manifest identity (frames cannot claim another origin —
+        // the bridge overwrites whatever they send). Write-once: only fresh
+        // sessions are stamped, so a plugin continuing a user chat never
+        // re-brands it. The sidebar groups these runs apart from chats.
+        origin: Option<String>,
     ) -> anyhow::Result<tokio::sync::broadcast::Receiver<serde_json::Value>> {
- // Staged execution mode for a NEW session (binding: chosen at
+        // Only the plugin namespace is accepted on this API — `scheduled`
+        // and other subsystem origins are stamped by their own creators.
+        // Unknown shapes fail loudly instead of silently branding the row.
+        if let Some(origin) = origin.as_deref() {
+            let valid = origin
+                .strip_prefix("plugin:")
+                .map(|name| {
+                    !name.is_empty()
+                        && name.len() <= 128
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                })
+                .unwrap_or(false);
+            if !valid {
+                return Err(anyhow::anyhow!(
+                    "invalid session origin `{origin}` (expected `plugin:<name>`)"
+                ));
+            }
+        }
+        // Staged execution mode for a NEW session (binding: chosen at
         // creation, locked per session). Only an explicitly passed value takes
         // effect (the Coding renderer always sends one for new sessions,
         // including standard; Chat sends none and the kernel mode stays
@@ -1369,7 +1555,10 @@ impl HostRuntime {
                 let p = crate::permission_presets::parse(name).ok_or_else(|| {
                     anyhow::anyhow!("unknown permission preset `{name}` (manual|accept-edits|auto|danger-full-access)")
                 })?;
-                Some(crate::preset::Preset { sandbox: p.sandbox, approval: p.approval })
+                Some(crate::preset::Preset {
+                    sandbox: p.sandbox,
+                    approval: p.approval,
+                })
             }
             None => None,
         };
@@ -1390,6 +1579,7 @@ impl HostRuntime {
             SessionRunGuard {
                 running,
                 session_id: session_id.clone(),
+                signals: Arc::clone(&self.turn_signals),
             }
         };
         // Which agent runs: named by the caller, defaulting to the built-in
@@ -1400,7 +1590,7 @@ impl HostRuntime {
         // falling back.
         let agent_name = agent.unwrap_or_else(|| crate::CHAT_AGENT_NAME.to_string());
         self.ensure_agent_residency(&agent_name)?;
- // WI-5 (ui-agent-preset parity): agent_preset is a creation-time
+        // WI-5 (ui-agent-preset parity): agent_preset is a creation-time
         // binding like execution_mode. New session → validate against the
         // roster and thread to the kernel header stamp; continuing session →
         // locked (AGENT_PRESET_LOCKED). Every run re-syncs the registry so
@@ -1466,6 +1656,15 @@ impl HostRuntime {
         }
         let model_override = config.model.clone();
         let model_id = config.model_id.clone();
+        // WI-254: the kernel re-derives the provider from the model key
+        // (provider_entry_for); a bare variant id falls back to a
+        // settings-order scan and lands on the WRONG provider when two
+        // catalogs list the same variant (qwen4-max under both the `qwen`
+        // preset and a custom `bailian` → turns rode `qwen`, whose adapter
+        // this run never activated → NO_ADAPTER). Forward the profile's
+        // composite `providerId/variantId` so the exact BUG-43 match wins.
+        let kernel_model_key =
+            resolve_kernel_model_key(model_id.as_deref(), model_override.as_deref());
         let project_id = config.project_id.clone();
         let working_dir = config.working_dir.clone();
         // Isolation for this run: the caller's per-session toggle wins, the
@@ -1540,7 +1739,7 @@ impl HostRuntime {
                                         id: MessageId("memory-select".into()),
                                         role: MessageRole::User,
                                         content: vec![ContentBlock::Text(prompt)],
-                                        source: MessageSource::User,
+                                        source: MessageSource::user(),
                                     }],
                                     system: None,
                                     temperature: None,
@@ -1629,29 +1828,25 @@ impl HostRuntime {
         }
 
         let (event_tx, event_rx) = tokio::sync::broadcast::channel::<serde_json::Value>(1024);
-        // P2 precheck: the current model is declared/remembered as text-only → images never ride the wire (cold placeholders).
-        // P2 precheck keyed on the provider this execute actually activated
-        // (title_provider), not the first-registered route — provider B's
-        // turns must not inherit provider A's vision declaration. Memory key
-        // carries the model (WI-152 S4): a text-only variant must not poison
-        // a vision-capable sibling on the same provider.
-        let provider_key = if title_provider.is_empty() {
-            self.active_provider_key()
+        // P2 precheck (per-model declaration): the activated model variant's
+        // declaration is a claim about the endpoint, not a check of it.
+        // Undeclared/true → images ride the wire and the provider's own
+        // error arbitrates; declared text-only (`supports_vision: false`) →
+        // the run is stamped so request assembly rejects any image block
+        // loudly (user message, history after a mid-session switch, tool
+        // output). Keyed on the route this execute actually activated
+        // (title_provider/title_model), not the first-registered route —
+        // provider B's turns must not inherit provider A's declaration.
+        let (declared_provider, declared_model) = if !title_provider.is_empty() {
+            (Some(title_provider.clone()), Some(title_model.clone()))
         } else {
-            title_provider.clone()
+            let cfg = self.resolve_agent_config(&agent_name);
+            (cfg.model_id, cfg.model)
         };
-        let memory_model = if title_model.is_empty() {
-            config.model.clone().unwrap_or_default()
-        } else {
-            title_model.clone()
+        let rejects_images = match (&declared_provider, &declared_model) {
+            (Some(pid), Some(mid)) => self.model_declares_text_only(pid, mid),
+            _ => false,
         };
-        let text_only_model =
-            self.active_model_supports_vision_for(&provider_key, &memory_model) == Some(false);
-        // WI-152: only routes with NO built-in declaration may learn a
-        // text-only memory from a failed image turn — table-backed routes
-        // surface the error to the user instead of silently flipping.
-        let vision_memory_eligible = crate::vision::builtin_vision(&provider_key).is_none();
-        let watch_rx = event_rx.resubscribe();
         // WI-97: the goal watcher's own subscription — taken before the
         // outer spawn moves event_rx.
         let goal_watch_rx = event_rx.resubscribe();
@@ -1667,13 +1862,20 @@ impl HostRuntime {
         let running_guard = running_guard;
         let spawn_agent_preset = agent_preset;
         let spawn_agent_name = agent_name.clone();
-        // 逐字节实时一致：快照上下文在 spawn 前构建（避免借用逃逸）。
+        let approval_reconciled = self.approval_reconciled.clone();
+        // Byte-for-byte live consistency: build the snapshot context before the
+        // spawn (avoids a borrow escaping).
         let trace_ctx = Some(crate::plugin_kernel::TraceSnapContext {
             inner: Arc::clone(&inner_arc),
             epochs: Arc::clone(&self.trace_epochs),
         });
         handle.spawn(async move {
             let mut running_guard = running_guard;
+            // WI-249/BUG-205: no turn runs before boot approval reconciliation
+            // closes the previous process's dangling asks. The gate is a watch
+            // channel — it holds no inner lock, so the UI's workspace/session
+            // listing stays responsive while the background scan finishes.
+            await_approval_reconcile(approval_reconciled.clone()).await;
             let kernel = {
                 let l = inner_arc.lock().await;
                 l.as_ref().map(|i| i.agent.clone())
@@ -1690,6 +1892,27 @@ impl HostRuntime {
             // `sessions.running` reports the session for the whole first turn
             // and the sidebar poll materializes the row immediately (WI-179).
             running_guard.adopt(&sid);
+            // Plugin platform P1: freshness anchor, captured BEFORE this
+            // run's own stamps. A session is fresh only if no earlier execute
+            // attempt left a projection row or a log — a first turn that
+            // failed before writing its log still counts as created (its
+            // agent stamp proves it), so a later plugin continuation never
+            // re-brands it. Legacy sessions (log but no projection row) are
+            // covered by the log check.
+            let fresh_session = {
+                let inner = inner_arc.lock().await;
+                match inner.as_ref() {
+                    Some(runtime) => {
+                        !runtime.host_store.session_projection_exists(&sid)
+                            && runtime
+                                .persistence
+                                .coordinator()
+                                .load(starriver_kernel::session::SessionId(sid.clone()))
+                                .is_err()
+                    }
+                    None => false,
+                }
+            };
             // New session: apply the staged mode to the kernel first (the
             // preset is stamped on SessionCreated), and write the mode into the
             // projcache as soon as the session id exists (write-once, locked for
@@ -1714,6 +1937,21 @@ impl HostRuntime {
                         .stamp_session_agent(&sid, &spawn_agent_name)
                     {
                         tracing::warn!(session = %sid, error = %e, "stamp session agent failed");
+                    }
+                }
+            }
+            // Plugin platform P1: plugin-spawned background sessions carry a
+            // durable `plugin:<name>` origin so the sidebar groups them apart
+            // from the user's chats (projection only — never hidden/deleted).
+            // Creation-time only (fresh_session above): a plugin continuing
+            // an existing chat must never re-brand it.
+            if fresh_session {
+                if let Some(ref origin) = origin {
+                    let inner = inner_arc.lock().await;
+                    if let Some(ref runtime) = *inner {
+                        if let Err(e) = runtime.host_store.stamp_session_origin(&sid, origin) {
+                            tracing::warn!(session = %sid, error = %e, "stamp session origin failed");
+                        }
                     }
                 }
             }
@@ -1755,78 +1993,11 @@ impl HostRuntime {
             //
             // WI-152 S3: no OCR preprocessing — every reference either
             // resolves (rides the request per the cold/hot projection) or
-            // stays verbatim in the text. Text-only models never receive
-            // image data (request-time projection sheds them to placeholders).
+            // stays verbatim in the text. Declared-text-only runs never
+            // reach the wire with image data: request assembly rejects the
+            // turn with an explicit error instead of stripping.
             let (task, image_blocks) =
                 crate::attachments::extract_image_blocks(&task, &attachment_store);
-            // WI-152 S2 backend defense: a text-only route never receives
-            // image data (composer gate blocks new attachments; this catches
-            // history images after a mid-session model switch and API-direct
-            // sends). The note rides the logged user message so both the
-            // model and the UI see why the images are absent; the request-time
-            // projection sheds the blocks to placeholders.
-            //
-            // extract_image_blocks now returns the position-faithful content
-            // (text segments interleaved with Image blocks), so the note
-            // becomes a trailing Text block instead of being glued onto the
-            // (stripped) title text.
-            let image_count = image_blocks
-                .iter()
-                .filter(|b| matches!(b, starriver_kernel::llm::ContentBlock::Image { .. }))
-                .count();
-            let image_blocks = if text_only_model && image_count > 0 {
-                let mut blocks = image_blocks;
-                blocks.push(starriver_kernel::llm::ContentBlock::Text(format!(
-                    "[已忽略 {image_count} 张图片：当前模型不支持图片输入]"
-                )));
-                blocks
-            } else {
-                image_blocks
-            };
-            let has_images = image_count > 0;
-
-            // Error memory: if a turn that sent images ends with an
-            // "images not supported"-style error, remember the route (S4:
-            // provider+model key, TTL-bounded at read time) and downgrade
-            // automatically afterwards. Only undeclared routes are recorded —
-            // declared/table-backed routes surface the error to the user
-            // instead of silently flipping (the UI's supports_vision checkbox
-            // always wins and can correct a record).
-            if has_images {
-                let memory_key = Self::vision_memory_key(&provider_key, &memory_model);
-                let mut watch_rx = watch_rx.resubscribe();
-                tokio::spawn(async move {
-                    for _ in 0..600 {
-                        match tokio::time::timeout(
-                            std::time::Duration::from_millis(500),
-                            watch_rx.recv(),
-                        )
-                        .await
-                        {
-                            Ok(Ok(ev)) if ev["type"] == "turnError" => {
-                                let msg = ev["error"].as_str().unwrap_or("");
-                                // GLM/bigmodel's Chinese validation error
-                                // (`messages.content.type 参数非法，取值范围
-                                // ['text']`) matched none of the English
-                                // keywords, so the route never learned and
-                                // every image turn failed identically.
-                                if vision_memory_eligible
-                                    && crate::vision::is_text_only_rejection(msg)
-                                {
-                                    Self::text_only_providers()
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(memory_key, std::time::SystemTime::now());
-                                }
-                                break;
-                            }
-                            Ok(Ok(ev)) if ev["type"] == "turnEnd" => break,
-                            Ok(_) => {}
-                            _ => break,
-                        }
-                    }
-                });
-            }
 
 
 
@@ -1945,19 +2116,16 @@ impl HostRuntime {
                     .execute_with_meta_in(
                         round_task.clone(),
                         Some(sid.clone()),
-                        model_override.clone(),
+                        kernel_model_key.clone(),
                         event_tx.clone(),
                         cancel.clone(),
                         Some(crate::plugin_kernel::HostSessionMeta {
                             title: Some(crate::helpers::truncate_title(&round_task, 40)),
-                            // Text-only model: images never ride the wire —
-                            // request-time projection goes all-cold
-                            // (metadata placeholders replace Image blocks).
-                            image_hot_override: if text_only_model {
-                                Some((0, 0))
-                            } else {
-                                None
-                            },
+                            // Declared-text-only model (per-model declaration): the
+                            // request-assembly projection rejects any image
+                            // block with an explicit error instead of
+                            // putting image data on the wire.
+                            reject_images: rejects_images,
                         }),
                         // Stamp the resolved workspace root (or the worktree when
                         // isolated) into the header — the sandbox boundary.
@@ -1966,6 +2134,7 @@ impl HostRuntime {
                         spawn_agent_preset.clone(),
                         permission_bundle.clone(),
                         trace_ctx.clone(),
+                        client_request_id.clone(),
                     )
                     .await
                 {
@@ -2144,7 +2313,6 @@ impl HostRuntime {
         Ok(event_rx)
     }
 
-
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         // Only do the final checkpoint; do not drop the runtime here:
         // the shutdown future runs on this runtime's own worker, and dropping the runtime itself would panic
@@ -2152,6 +2320,23 @@ impl HostRuntime {
         // The runtime lives as long as HostRuntime itself.
         let l = self.inner.lock().await;
         if let Some(inner) = l.as_ref() {
+            // Last line of defense: reclaim every background terminal before the
+            // host exits. Otherwise we can only hope the OS sends SIGHUP to the
+            // PTY foreground process group on exit — orphaned background process
+            // groups (dev servers that ignore HUP, etc.) would outlive the host.
+            // kill is bounded-quiescent (after SIGKILL it usually exits within one
+            // poll), so running it before the final flush does not affect exit.
+            let killed = inner.agent.terminal_service.kill_all();
+            if killed > 0 {
+                tracing::info!(killed, "background terminals reaped at host shutdown");
+            }
+            // Browser session reclaim: headless Chrome child processes and their
+            // profile dirs are not cleaned up automatically on host exit; reap them
+            // explicitly before the final flush.
+            let reaped = inner.agent.browser_service.kill_all().await;
+            if reaped > 0 {
+                tracing::info!(reaped, "browser sessions reaped at host shutdown");
+            }
             // WI-164: the final checkpoint flush is the last chance to
             // persist the tail of every live session — dropping its error
             // silently meant quiet data loss at shutdown.
@@ -2175,9 +2360,142 @@ fn validate_api_format(api_format: &str) -> Result<(), String> {
     }
 }
 
+/// WI-254/BUG-203: decide the model key handed to the kernel. The kernel
+/// re-derives the owning provider from this key (`provider_entry_for`); a bare
+/// variant id falls back to a settings-order scan and lands on the WRONG
+/// provider when two catalogs list the same variant. When the profile names a
+/// provider (`model_id`) and the override is a bare variant, forward the
+/// composite `providerId/variantId` so the exact BUG-43 match wins. Any other
+/// shape passes the override through unchanged (already composite, or no
+/// provider/override to combine).
+pub(crate) fn resolve_kernel_model_key(
+    model_id: Option<&str>,
+    model_override: Option<&str>,
+) -> Option<String> {
+    match (model_id, model_override) {
+        (Some(pid), Some(vid)) if !vid.contains('/') => Some(format!("{pid}/{vid}")),
+        _ => model_override.map(str::to_string),
+    }
+}
+
+/// WI-249/BUG-205: await the boot approval-reconciliation completion gate.
+/// Returns immediately once the background scan has signalled `true`; if the
+/// sender is dropped before completion (runtime teardown) the `changed()`
+/// error breaks the wait so a turn is never wedged forever. Holds no inner
+/// lock — the UI's workspace/session listing stays responsive throughout.
+pub(crate) async fn await_approval_reconcile(mut rx: tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── BUG-203 (WI-254): composite model-key forwarding ──────────────
+
+    #[test]
+    fn kernel_key_combines_named_provider_and_bare_variant() {
+        assert_eq!(
+            resolve_kernel_model_key(Some("bailian"), Some("qwen4-max")),
+            Some("bailian/qwen4-max".to_string())
+        );
+    }
+
+    #[test]
+    fn kernel_key_passes_through_an_already_composite_override() {
+        // The override already names a provider — never double-prefix it.
+        assert_eq!(
+            resolve_kernel_model_key(Some("bailian"), Some("zhipu/glm-5.3")),
+            Some("zhipu/glm-5.3".to_string())
+        );
+    }
+
+    #[test]
+    fn kernel_key_without_a_named_provider_passes_the_override() {
+        assert_eq!(
+            resolve_kernel_model_key(None, Some("qwen4-max")),
+            Some("qwen4-max".to_string())
+        );
+    }
+
+    #[test]
+    fn kernel_key_without_an_override_stays_none() {
+        assert_eq!(resolve_kernel_model_key(Some("bailian"), None), None);
+        assert_eq!(resolve_kernel_model_key(None, None), None);
+    }
+
+    #[test]
+    fn kernel_key_guard_is_only_on_the_variant_slash() {
+        // An empty provider id is still `Some`; the match guard inspects only
+        // whether the variant contains '/'. Pins the exact branch condition.
+        assert_eq!(
+            resolve_kernel_model_key(Some(""), Some("m")),
+            Some("/m".to_string())
+        );
+    }
+
+    #[test]
+    fn kernel_key_forwards_an_empty_variant_as_a_trailing_slash() {
+        // An empty override is still `Some` and contains no '/', so the guard
+        // builds `pid/`; the kernel's BUG-143 fill later resolves the default.
+        assert_eq!(
+            resolve_kernel_model_key(Some("bailian"), Some("")),
+            Some("bailian/".to_string())
+        );
+    }
+
+    // ── BUG-205 (WI-249): boot reconciliation completion gate ─────────
+
+    #[tokio::test]
+    async fn reconcile_gate_returns_immediately_when_already_complete() {
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        // Already signalled: the gate must not wait.
+        await_approval_reconcile(rx).await;
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn reconcile_gate_waits_until_the_scan_signals_completion() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let waiter = tokio::spawn(await_approval_reconcile(rx));
+        // Not complete yet — the waiter must still be pending.
+        assert!(!waiter.is_finished());
+        tx.send(true).unwrap();
+        waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_gate_releases_when_the_sender_is_dropped() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let waiter = tokio::spawn(await_approval_reconcile(rx));
+        assert!(!waiter.is_finished());
+        // Teardown before completion: changed() errors and the wait breaks,
+        // so a turn is never wedged forever.
+        drop(tx);
+        waiter.await.unwrap();
+    }
+
+    #[test]
+    fn boot_reconciliation_completes_in_the_background_and_signals_the_gate() {
+        crate::testutil::with_temp_home(|home| {
+            std::fs::create_dir_all(home.join(".starriver")).unwrap();
+            let rt = HostRuntime::new(None).expect("runtime constructs");
+            // BUG-205: construction must NOT block on the scan; the background
+            // task signals completion afterwards. Await the gate here (empty
+            // store → the scan finishes almost immediately).
+            let mut rx = rt.approval_reconciled.clone();
+            rt.runtime_handle.block_on(async move {
+                while !*rx.borrow_and_update() {
+                    rx.changed().await.expect("sender stays alive until completion");
+                }
+            });
+            assert!(*rt.approval_reconciled.borrow(), "the boot gate must end signalled");
+        });
+    }
 
     /// 2026-10-04 regression: initial MCP discovery must stay off the
     /// `HostRuntime::new` critical path. Inline discovery made the Electron
@@ -2204,6 +2522,276 @@ mod tests {
                  discovery must not block startup",
                 elapsed.as_secs()
             );
+        });
+    }
+
+    /// BUG-156: a session that never started (execute lost before
+    /// registration, or unknown id) reports NotRunning immediately instead
+    /// of looking identical to "still running" — the case headless drivers
+    /// previously detected by polling `sessions.running` with retries.
+    #[test]
+    fn wait_turn_reports_not_running_for_unknown_session() {
+        crate::testutil::with_temp_home(|home| {
+            std::fs::create_dir_all(home.join(".starriver")).unwrap();
+            let rt = HostRuntime::new(None).expect("runtime constructs");
+            let started = std::time::Instant::now();
+            let outcome = rt.wait_turn("no-such-session", std::time::Duration::from_secs(30));
+            assert_eq!(outcome, WaitTurnOutcome::NotRunning);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "NotRunning must return without waiting out the timeout"
+            );
+        });
+    }
+
+    /// Plugin platform P1: a plugin-spawned background session carries the
+    /// durable `plugin:<name>` origin (sidebar groups it apart from chats);
+    /// a continuation never re-stamps it; malformed origins fail loudly
+    /// before anything runs. The turn itself needs no LLM — the stamp lands
+    /// in the spawned task before the kernel runs, and the projection is
+    /// polled until it appears.
+    #[test]
+    fn execute_stamps_plugin_origin_write_once() {
+        crate::testutil::with_temp_home(|home| {
+            std::fs::create_dir_all(home.join(".starriver")).unwrap();
+            let rt = HostRuntime::new(None).expect("runtime constructs");
+
+            // Only the plugin namespace is accepted; bad shapes are a caller
+            // bug and must not create a session or leave a running guard.
+            for bad in ["scheduled", "plugin:", "plugin:../evil", "plugin:a b", "chat"] {
+                let err = rt
+                    .execute(
+                        "t".into(), None, None, None, None, None, None, None,
+                        Some(bad.into()),
+                    )
+                    .expect_err("bad origin must fail");
+                assert!(err.to_string().contains("invalid session origin"), "{bad}: {err}");
+            }
+            assert!(rt.list_sessions(None).is_empty(), "rejected origins must not create sessions");
+
+            let _rx = rt
+                .execute(
+                    "bg task".into(), None, None, None, None, None, None, None,
+                    Some("plugin:demo".into()),
+                )
+                .expect("execute accepts a plugin origin");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let sid = loop {
+                if let Some(s) = rt
+                    .list_sessions(None)
+                    .into_iter()
+                    .find(|s| s.origin.as_deref() == Some("plugin:demo"))
+                {
+                    break s.id;
+                }
+                assert!(std::time::Instant::now() < deadline, "origin stamp never landed");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            wait_turn_idle(&rt, &sid);
+
+            // Continuation with a DIFFERENT origin claim: write-once holds.
+            let _rx = rt
+                .execute(
+                    "follow-up".into(), Some(sid.clone()), None, None, None, None, None, None,
+                    Some("plugin:other".into()),
+                )
+                .expect("continuation executes");
+            wait_turn_idle(&rt, &sid);
+            let row = rt
+                .list_sessions(None)
+                .into_iter()
+                .find(|s| s.id == sid)
+                .expect("session row");
+            assert_eq!(row.origin.as_deref(), Some("plugin:demo"), "origin must never change");
+        });
+    }
+
+    /// Plugin platform P1: a plugin continuing a plain user chat must never
+    /// re-brand it — the origin stamp is creation-time only, so the chat
+    /// stays in the user's Chats folder, not Plugin runs.
+    #[test]
+    fn execute_origin_never_rebrands_existing_chat() {
+        crate::testutil::with_temp_home(|home| {
+            std::fs::create_dir_all(home.join(".starriver")).unwrap();
+            let rt = HostRuntime::new(None).expect("runtime constructs");
+
+            let _rx = rt
+                .execute("user chat".into(), None, None, None, None, None, None, None, None)
+                .expect("chat executes");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let sid = loop {
+                if let Some(s) = rt.list_sessions(None).into_iter().next() {
+                    break s.id;
+                }
+                assert!(std::time::Instant::now() < deadline, "chat session never appeared");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            wait_turn_idle(&rt, &sid);
+
+            // The plugin bridge injects origin on EVERY session.execute it
+            // forwards (including continuations) — the host must ignore it
+            // for an existing session.
+            let _rx = rt
+                .execute(
+                    "plugin follow-up".into(), Some(sid.clone()), None, None, None, None, None, None,
+                    Some("plugin:demo".into()),
+                )
+                .expect("continuation executes");
+            wait_turn_idle(&rt, &sid);
+            let row = rt
+                .list_sessions(None)
+                .into_iter()
+                .find(|s| s.id == sid)
+                .expect("session row");
+            assert_eq!(row.origin, None, "a user chat must never gain a plugin origin");
+        });
+    }
+
+    /// Block until the session has no live turn. Without an LLM the turn
+    /// fails fast — often before the first poll — so NotRunning (BUG-156:
+    /// finished or never started) is the expected idle signal, not a bug.
+    /// D: a breaker/error-ended turn reports Failed; that is still a terminal
+    /// (idle) outcome, so it breaks the wait just like Completed.
+    fn wait_turn_idle(rt: &HostRuntime, sid: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            match rt.wait_turn(sid, std::time::Duration::from_secs(1)) {
+                WaitTurnOutcome::NotRunning
+                | WaitTurnOutcome::Completed
+                | WaitTurnOutcome::Failed => break,
+                WaitTurnOutcome::Timeout => {
+                    assert!(std::time::Instant::now() < deadline, "turn never ended");
+                }
+            }
+        }
+    }
+
+    /// BUG-156: the turn-end wake fires when the run guard drops — the same
+    /// path a real execute takes on completion, cancellation, and early
+    /// exit. A waiter that registered before the drop must observe
+    /// Completed; one that snapshots after it must not sleep unwakeably.
+    #[test]
+    fn wait_turn_wakes_when_the_run_guard_drops() {
+        crate::testutil::with_temp_home(|home| {
+            std::fs::create_dir_all(home.join(".starriver")).unwrap();
+            let rt = std::sync::Arc::new(HostRuntime::new(None).expect("runtime constructs"));
+            rt.running_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert("s-wait".to_string());
+            let waiter = {
+                let rt = std::sync::Arc::clone(&rt);
+                std::thread::spawn(move || {
+                    rt.wait_turn("s-wait", std::time::Duration::from_secs(10))
+                })
+            };
+            // Let the waiter reach its wait (the post-snapshot re-check
+            // below makes even a late registration correct).
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // Simulate the execute path's guard lifecycle: the drop removes
+            // the sid from the running set and bumps the wake counter.
+            let guard = SessionRunGuard {
+                running: Arc::clone(&rt.running_sessions),
+                session_id: Some("s-wait".to_string()),
+                signals: Arc::clone(&rt.turn_signals),
+            };
+            drop(guard);
+            let outcome = waiter.join().expect("waiter thread");
+            assert_eq!(outcome, WaitTurnOutcome::Completed);
+        });
+    }
+
+    /// D end-to-end: an errored turn surfaces as `Failed` (not the pre-D false
+    /// `Completed`) and exposes its durable `turn/end` reason. With no LLM the
+    /// turn fails fast with kind "error" — the same shape a loop-guard breaker
+    /// now produces (D1). We let the real turn persist its error, then drive
+    /// the wait_turn → classify_turn_end → last_turn_end_reason chain
+    /// deterministically via a controlled run-guard drop (the turn already
+    /// ended, so a bare wait_turn would short-circuit to NotRunning before
+    /// classify ever runs).
+    #[test]
+    fn wait_turn_reports_failed_and_exposes_reason_for_an_errored_turn() {
+        crate::testutil::with_temp_home(|home| {
+            std::fs::create_dir_all(home.join(".starriver")).unwrap();
+            let rt = std::sync::Arc::new(HostRuntime::new(None).expect("runtime constructs"));
+            let _rx = rt
+                .execute(
+                    "do something".into(), None, None, None, None, None, None, None, None,
+                )
+                .expect("execute");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let sid = loop {
+                if let Some(s) = rt.list_sessions(None).into_iter().next() {
+                    break s.id;
+                }
+                assert!(std::time::Instant::now() < deadline, "session never created");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            wait_turn_idle(&rt, &sid);
+
+            // D4: the durable reason is loadable and honest (poll past any
+            // persistence-flush lag after the guard drop).
+            let reason_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let (kind, _message) = loop {
+                if let Some(r) = rt.last_turn_end_reason(&sid) {
+                    break r;
+                }
+                assert!(
+                    std::time::Instant::now() < reason_deadline,
+                    "turn/end reason never became durable"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            assert_eq!(kind, "error", "a no-LLM turn ends in error, exposed honestly");
+
+            // D3: drive the classify path via a controlled guard drop. Re-arm
+            // the running slot so wait_turn observes a running→ended
+            // transition and classifies the durable error.
+            rt.running_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sid.clone());
+            let waiter = {
+                let rt = std::sync::Arc::clone(&rt);
+                let sid = sid.clone();
+                std::thread::spawn(move || rt.wait_turn(&sid, std::time::Duration::from_secs(10)))
+            };
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let guard = SessionRunGuard {
+                running: Arc::clone(&rt.running_sessions),
+                session_id: Some(sid.clone()),
+                signals: Arc::clone(&rt.turn_signals),
+            };
+            drop(guard);
+            let outcome = waiter.join().expect("waiter thread");
+            assert_eq!(
+                outcome, WaitTurnOutcome::Failed,
+                "an errored turn classifies as Failed, not Completed"
+            );
+        });
+    }
+
+    /// BUG-156: a live turn past the deadline reports Timeout, not
+    /// Completed — a false completion would hand the client a stale
+    /// transcript.
+    #[test]
+    fn wait_turn_times_out_while_the_turn_is_live() {
+        crate::testutil::with_temp_home(|home| {
+            std::fs::create_dir_all(home.join(".starriver")).unwrap();
+            let rt = HostRuntime::new(None).expect("runtime constructs");
+            rt.running_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert("s-live".to_string());
+            let started = std::time::Instant::now();
+            let outcome = rt.wait_turn("s-live", std::time::Duration::from_millis(150));
+            assert_eq!(outcome, WaitTurnOutcome::Timeout);
+            assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+            // Cleanup so the temp home drop is not surprised by a live slot.
+            rt.running_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove("s-live");
         });
     }
 
@@ -2236,7 +2824,9 @@ mod tests {
             parameters: cordis_rslite::Value::new(()),
             output: cordis_rslite::Value::new(()),
             render: std::sync::Arc::new(|_, value| {
-                vec![starriver_kernel::llm::ContentBlock::Text(format!("{value:?}"))]
+                vec![starriver_kernel::llm::ContentBlock::Text(format!(
+                    "{value:?}"
+                ))]
             }),
             executor: std::sync::Arc::new(Echo),
             is_concurrency_safe: None,
@@ -2291,92 +2881,6 @@ mod tests {
         assert!(HostRuntime::credential_ref_from("").is_none());
     }
 
-    /// WI-152 S4: the TTL check is pure — fresh entries count, aged entries
-    /// expire, and `ttl_hours == 0` means "keep forever".
-    #[test]
-    fn vision_error_memory_ttl_is_pure_and_zero_means_forever() {
-        let now = std::time::SystemTime::now();
-        assert!(HostRuntime::memory_entry_current(now, 168, now));
-        let old = now - std::time::Duration::from_secs(169 * 3600);
-        assert!(!HostRuntime::memory_entry_current(old, 168, now));
-        assert!(
-            HostRuntime::memory_entry_current(old, 0, now),
-            "0 = forever"
-        );
-    }
-
-    /// WI-152 S4: the error memory is keyed per provider+model and only
-    /// consulted for routes WITHOUT a built-in declaration — a table-backed
-    /// provider is never flipped by a runtime error record.
-    #[test]
-    fn vision_error_memory_is_route_scoped_and_table_shielded() {
-        crate::testutil::with_temp_home(|_home| {
-            let host = crate::HostRuntime::new(None).expect("host boots");
-            host.add_model(
-                "relay".into(),
-                "Relay".into(),
-                "cloud".into(),
-                "openai-compat".into(),
-                Some("https://relay.example.com".into()),
-                Some("sk-test".into()),
-                None,
-                "relay-chat".into(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .expect("add model");
-            let record = |provider: &str, model: &str| {
-                HostRuntime::text_only_providers().lock().unwrap().insert(
-                    HostRuntime::vision_memory_key(provider, model),
-                    std::time::SystemTime::now(),
-                );
-            };
-
-            // Route granularity: relay/m1 poisoned → relay/m2 unaffected.
-            record("relay", "m1");
-            assert_eq!(
-                host.active_model_supports_vision_for("relay", "m1"),
-                Some(false)
-            );
-            assert_eq!(host.active_model_supports_vision_for("relay", "m2"), None);
-
-            // Table-backed providers are never flipped by a memory record.
-            host.add_model(
-                "deepseek".into(),
-                "DeepSeek".into(),
-                "cloud".into(),
-                "openai-compat".into(),
-                Some("https://api.deepseek.com".into()),
-                Some("sk-test".into()),
-                None,
-                "deepseek-chat".into(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .expect("add deepseek");
-            record("deepseek", "deepseek-chat");
-            assert_eq!(
-                host.active_model_supports_vision_for("deepseek", "deepseek-chat"),
-                Some(true),
-                "builtin-table providers ignore error memory"
-            );
-        });
-    }
-
     #[test]
     fn resolve_credential_field_resolves_refs_and_normalizes_missing() {
         // Env var refs resolve through the environment.
@@ -2409,7 +2913,9 @@ async fn account_goal_usage(
     if ev["type"].as_str() != Some("usage") {
         return;
     }
-    let tokens = ev["inputTokens"].as_u64().unwrap_or(0)
+    let tokens = ev["inputTokens"]
+        .as_u64()
+        .unwrap_or(0)
         .saturating_add(ev["outputTokens"].as_u64().unwrap_or(0));
     let broadcast = {
         let inner = inner_arc.lock().await;
@@ -2467,7 +2973,10 @@ async fn reregister_discovered(
     name: String,
     definitions: Vec<starriver_kernel::tools::ToolDefinition>,
 ) {
-    if let Err(error) = agent.register_mcp_definitions(&name, definitions.clone()).await {
+    if let Err(error) = agent
+        .register_mcp_definitions(&name, definitions.clone())
+        .await
+    {
         tracing::warn!(server = %name, error = %error, "kernel MCP registration failed");
     }
     mcp_tools.write().unwrap().insert(

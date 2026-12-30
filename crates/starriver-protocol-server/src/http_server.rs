@@ -31,7 +31,7 @@ pub type Dispatcher = Arc<
 pub struct HttpServer {
     port: u16,
     token: String,
-    /// 进程实例 id（随 serverHello 下发；每次 spawn 重新生成）。
+    /// Process instance id (sent with serverHello; regenerated on each spawn).
     instance_id: String,
     cancel: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
@@ -140,8 +140,8 @@ pub async fn spawn_with(
     let history: Arc<Mutex<VecDeque<(u64, EventEnvelope)>>> = Arc::new(Mutex::new(VecDeque::new()));
     let next_seq = Arc::new(AtomicU64::new(0));
     let heartbeat = std::time::Duration::from_secs(options.heartbeat_secs.max(1));
-    // 进程实例 id：随事件流下发给客户端做「服务端重启」检测（global_seq 在
-    // 重启后从 0 重新计数，客户端持久化的 after= 旧水位会把新事件全部滤掉）。
+    // Process instance id: sent to clients on the event stream for "server restart" detection (global_seq
+    // restarts from 0 after a reboot; a client's persisted after= old watermark would filter out all new events).
     let instance_id = uuid::Uuid::new_v4().simple().to_string();
     let emit = make_emit(&events, &history, &next_seq).expect("emit sink always constructible");
     let handle = runtime.spawn(serve(
@@ -199,17 +199,17 @@ async fn serve(
     }
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: Option<String>,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct HttpRequest {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) query: Option<String>,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
     /// Bytes already read past `Content-Length` (a WebSocket client may
     /// pipeline its first frame with the handshake GET — the upgrade path
     /// MUST replay them into the frame reader or the first frame is lost).
     #[allow(dead_code)]
-    leftover: Vec<u8>,
+    pub(crate) leftover: Vec<u8>,
 }
 
 async fn handle_connection(
@@ -299,23 +299,30 @@ async fn handle_connection(
             .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("token=")));
         let via_header = authorized(&request, &token);
         if query_token != Some(token.as_str()) && !via_header {
-            return write_response(&mut stream, 401, "application/json",
+            return write_response(
+                &mut stream,
+                401,
+                "application/json",
                 br#"{"error":{"code":"UNAUTHORIZED","message":"missing or invalid token"}}"#,
-            ).await;
+            )
+            .await;
         }
         let key = request
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
             .map(|(_, value)| value.clone());
-        let wants_upgrade = request
-            .headers
-            .iter()
-            .any(|(name, value)| {
-                name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
-            });
+        let wants_upgrade = request.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket")
+        });
         let (Some(key), true) = (key, wants_upgrade) else {
-            return write_response(&mut stream, 400, "text/plain", b"websocket upgrade required").await;
+            return write_response(
+                &mut stream,
+                400,
+                "text/plain",
+                b"websocket upgrade required",
+            )
+            .await;
         };
         let after = request
             .query
@@ -362,7 +369,17 @@ async fn handle_connection(
             .as_deref()
             .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("session=")))
             .map(str::to_string);
-        return serve_sse(&mut stream, events, history, after, session, heartbeat, &instance_id, &next_seq).await;
+        return serve_sse(
+            &mut stream,
+            events,
+            history,
+            after,
+            session,
+            heartbeat,
+            &instance_id,
+            &next_seq,
+        )
+        .await;
     }
 
     write_response(&mut stream, 404, "text/plain", b"not found").await
@@ -533,9 +550,8 @@ async fn serve_mux(
                                 // Host methods block internally — the same
                                 // spawn_blocking rule as the HTTP invoke.
                                 let task = tokio::task::spawn_blocking(move || {
-                                    dispatch(&request, emit).unwrap_or_else(|error| {
-                                        Response::err(&request, error)
-                                    })
+                                    dispatch(&request, emit)
+                                        .unwrap_or_else(|error| Response::err(&request, error))
                                 });
                                 match task.await {
                                     Ok(response) => {
@@ -646,9 +662,9 @@ async fn serve_sse(
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
     stream.write_all(head.as_bytes()).await?;
     stream.flush().await?;
-    // serverHello：订阅确认 + 实例 id + 当前水位。客户端（手机）比对持久化的
-    // 实例 id，发现更替即清零 after= 重连——global_seq 重启后从 0 计数，旧
-    // 水位会把新事件全部滤掉（手机永久耳聋的根因）。必须在头部之后写。
+    // serverHello: subscription ack + instance id + current watermark. The client (phone) compares the persisted
+    // instance id; on a change it zeroes after= and reconnects — global_seq counts from 0 after restart, and the old
+    // watermark would filter out all new events (the root cause of the phone going permanently deaf). Must be written after the header.
     {
         let watermark = next_seq.load(std::sync::atomic::Ordering::SeqCst);
         let hello = serde_json::json!({
@@ -732,7 +748,7 @@ async fn serve_sse(
     Ok(())
 }
 
-async fn read_request(stream: &mut TcpStream) -> anyhow::Result<HttpRequest> {
+pub(crate) async fn read_request(stream: &mut TcpStream) -> anyhow::Result<HttpRequest> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end;
@@ -791,7 +807,7 @@ async fn read_request(stream: &mut TcpStream) -> anyhow::Result<HttpRequest> {
     })
 }
 
-async fn write_response(
+pub(crate) async fn write_response(
     stream: &mut TcpStream,
     status: u16,
     content_type: &str,
@@ -802,6 +818,8 @@ async fn write_response(
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
         _ => "Status",
     };
     let head = format!(
@@ -1036,7 +1054,10 @@ mod tests {
         .await
         .unwrap_or_default();
         let hits = text.matches(": keepalive").count();
-        assert!(hits >= 2, "expected ≥2 keepalive frames, got {hits}: {text}");
+        assert!(
+            hits >= 2,
+            "expected ≥2 keepalive frames, got {hits}: {text}"
+        );
         server.shutdown();
     }
 
@@ -1216,7 +1237,12 @@ mod tests {
     }
 
     impl WsClient {
-        async fn connect(port: u16, token: &str, after: Option<u64>, session: Option<&str>) -> Self {
+        async fn connect(
+            port: u16,
+            token: &str,
+            after: Option<u64>,
+            session: Option<&str>,
+        ) -> Self {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
@@ -1457,8 +1483,8 @@ mod tests {
             .as_slice(),
         )
         .await;
-        let mut ws = WsClient::connect(server.port(), server.token(), Some(0), Some("sess-a"))
-            .await;
+        let mut ws =
+            WsClient::connect(server.port(), server.token(), Some(0), Some("sess-a")).await;
         let only = ws.recv_text().await;
         assert!(only.contains("sess-a"), "{only}");
         assert!(!only.contains("sess-b"), "{only}");
@@ -1480,10 +1506,7 @@ mod tests {
         let text = ws.recv_text().await;
         let response: Response = serde_json::from_str(&text).unwrap();
         assert!(!response.ok);
-        assert_eq!(
-            response.error.unwrap().code,
-            "INVALID_PARAMS"
-        );
+        assert_eq!(response.error.unwrap().code, "INVALID_PARAMS");
         server.shutdown();
     }
 
@@ -1494,8 +1517,14 @@ mod tests {
         let response = client.get(format!("{base}/remote")).send().await.unwrap();
         assert_eq!(response.status().as_u16(), 200);
         let body = response.text().await.unwrap();
-        assert!(body.contains("/api/v1/mux"), "the shell connects to the mux: {body:?}");
-        assert!(body.contains("approval.respond"), "approval decisions ride the mux: {body:?}");
+        assert!(
+            body.contains("/api/v1/mux"),
+            "the shell connects to the mux: {body:?}"
+        );
+        assert!(
+            body.contains("approval.respond"),
+            "approval decisions ride the mux: {body:?}"
+        );
         server.shutdown();
     }
 }

@@ -4,7 +4,7 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
-    include: ['renderer/**/*.test.{ts,tsx}'],
+    include: ['renderer/**/*.test.{ts,tsx}', 'engineProxy.test.ts', 'engineLifecycle.test.ts'],
     setupFiles: [],
   },
 });

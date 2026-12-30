@@ -29,17 +29,19 @@ pub struct WebToolOverrides {
     pub web_search: Option<ToolDefinition>,
 }
 
-/// 逐字节实时一致（开放回合快照流）：由 host 注入的快照上下文。
-/// `inner` 走与 session.trace 完全相同的账本读取路径（load_projection_parts）；
-/// `epochs` 是 per-session 投影世代表（compaction/fork/回滚时递增，中继亦会
-/// 在见到 Compaction 事件时递增）。
+/// Byte-for-byte live consistency (open-turn snapshot stream): the snapshot
+/// context injected by the host. `inner` uses exactly the same ledger read
+/// path as session.trace (load_projection_parts); `epochs` is the per-session
+/// projection-generation table (bumped on compaction/fork/rollback, and also
+/// by the relay when it sees a Compaction event).
 #[derive(Clone)]
 pub struct TraceSnapContext {
     pub inner: Arc<tokio::sync::Mutex<Option<crate::RuntimeInner>>>,
     pub epochs: Arc<StdMutex<HashMap<String, u64>>>,
 }
 
-/// 每次运行的快照源（id 在 execute_with_meta_in 内才确定，故运行时构建）。
+/// Per-run snapshot source (the id is only fixed inside execute_with_meta_in,
+/// so this is built at run time).
 struct TraceSnapSource {
     session_id: String,
     ctx: TraceSnapContext,
@@ -63,20 +65,26 @@ impl TraceSnapSource {
         map.insert(self.session_id.clone(), next);
     }
 
-    /// 结构事件后计算开放回合快照：无 user 条目（回合未开始）或内容与上次
-    /// 相同 → None。
+    /// Compute the open-turn snapshot after a structural event: no user entry
+    /// (turn not started) or content identical to last time → None.
     async fn compute(&mut self) -> Option<UiEvent> {
         let inner = self.ctx.inner.clone();
         let session_id = self.session_id.clone();
         let l = inner.lock().await;
         let runtime = l.as_ref()?;
-        let (entries, tool_names) =
-            crate::sessions::load_projection_parts(runtime, &session_id).await.ok()?;
+        let (entries, tool_names) = crate::sessions::load_projection_parts(runtime, &session_id)
+            .await
+            .ok()?;
         let (turn_index, slice) = crate::sessions::open_turn_slice(entries)?;
         let epoch = self.epoch();
-        let event =
-            crate::sessions::build_trace_snapshot(&session_id, epoch, turn_index, slice, &tool_names)?;
-        // 相同内容跳过：对序列化文本做哈希。
+        let event = crate::sessions::build_trace_snapshot(
+            &session_id,
+            epoch,
+            turn_index,
+            slice,
+            &tool_names,
+        )?;
+        // Identical-content skip: hash the serialized text.
         use std::hash::{Hash, Hasher};
         let text = serde_json::to_string(&event).ok()?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -95,12 +103,11 @@ impl TraceSnapSource {
 pub struct HostSessionMeta {
     /// Display title; the host derives it from the task when absent.
     pub title: Option<String>,
-    /// Override the image-projection budgets for this run: (max_images,
-    /// max_request_bytes). `Some((0, 0))` forces every image cold (text-only
-    /// models: the request-time projection swaps Image blocks for metadata
-    /// placeholders instead of putting image data on the wire). `None` =
-    /// settings default.
-    pub image_hot_override: Option<(usize, u64)>,
+    /// per-model declaration: `true` when the activated variant
+    /// declares itself text-only (`supports_vision: false` in settings).
+    /// Request assembly then rejects any image block with an explicit error
+    /// naming the model, instead of putting image data on the wire.
+    pub reject_images: bool,
 }
 
 /// Per-server MCP tool registrations on the kernel seam.
@@ -122,37 +129,45 @@ pub const REVIEW_SECTION: &str = "mode:review";
 pub const IDENTITY_PROMPT: &str = "You are an AI agent powered by Starriver.";
 
 /// Text of the `-100` identity resident for one agent: suppressed when its
-/// prompt settings opt out (empty sections drop out of the assembly).
+/// prompt settings opt out (empty sections drop out of the assembly); an
+/// `identity.md` override file replaces the built-in default otherwise.
 pub fn identity_section_text(
     settings: Option<&starriver_kernel::system_prompt::PromptSettings>,
 ) -> String {
     match settings {
         Some(settings) if !settings.include_identity => String::new(),
-        _ => IDENTITY_PROMPT.to_string(),
+        _ => crate::prompt_override::section_override("identity")
+            .unwrap_or_else(|| IDENTITY_PROMPT.to_string()),
     }
 }
 
 /// Text of the `-99` harness:source resident (includeHarnessSource
-/// parity, wording per prompt-parity B.1); unset → no section.
+/// parity, wording per prompt-parity B.1); unset → no section. A `source.md`
+/// override file replaces the rendered default while the section is enabled.
 pub fn source_section_text(
     settings: Option<&starriver_kernel::system_prompt::PromptSettings>,
 ) -> String {
     match settings.and_then(|settings| settings.source_path.as_deref()) {
-        Some(path) => {
+        Some(path) => crate::prompt_override::section_override("source").unwrap_or_else(|| {
             format!("Source checkout: {path} — do not infer the working directory from this path.")
-        }
+        }),
         None => String::new(),
     }
 }
 
 /// Text of the `deployment:baseline` resident: the platform-level persona
-/// from settings; unset → no section.
+/// from settings; unset → no section. A `baseline.md` override file replaces
+/// the configured text while the section is configured.
 pub fn persona_global_section_text(
     settings: Option<&starriver_kernel::system_prompt::PromptSettings>,
 ) -> String {
-    settings
+    let configured = settings
         .and_then(|settings| settings.persona_global.clone())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if configured.is_empty() {
+        return configured;
+    }
+    crate::prompt_override::section_override("baseline").unwrap_or(configured)
 }
 
 /// The `coding` preset composed from CURRENT settings (backlog #7 settings
@@ -213,6 +228,9 @@ pub fn coding_preset(settings: &crate::settings::Settings) -> AgentOptions {
         max_parallel_tool_calls: settings.agent.max_parallel_tool_calls,
         // BUG-138: per-turn tool-call budget (repeat breaker) from settings.
         turn_tool_call_budget: settings.agent.turn_tool_call_budget,
+        // Advisory repeat-tool reminder (reference parity) from settings; unset
+        // keeps engine defaults. Purely advisory — never blocks a call.
+        repeat_reminder: settings.agent.repeat_reminder_options(),
         // WI-1: projection config/resolver are injected per-run in
         // default_agent_options (post-preset-merge), so the preset stays None.
         image_projection: None,
@@ -220,13 +238,18 @@ pub fn coding_preset(settings: &crate::settings::Settings) -> AgentOptions {
         // WI-163: same per-run injection for the MCP availability feed.
         mcp_status_feed: None,
         // No hardcoded visible-tools whitelist: EVERY registered tool
- // is presented (registry contract). The list drifted the
+        // is presented (registry contract). The list drifted the
         // moment new tools landed — git/terminal/todo/python_exec
         // were registered but invisible for months. Governance stays
         // where it belongs: sandbox gates + approval on the tools
         // themselves; the review whitelist and MCP projection still
         // flow through visible_tools below.
         visible_tools: None,
+        // WI-205: in-step pressure observation threshold. None = loop default
+        // (10_000 est); configurable per-run via caller AgentOptions
+        // (`in_step_pressure_signal_est`). A settings-UI seam is deferred —
+        // this increment is observation-only.
+        in_step_pressure_signal_est: None,
     }
 }
 
@@ -240,13 +263,14 @@ pub fn coding_preset(settings: &crate::settings::Settings) -> AgentOptions {
 pub fn language_section_text(
     settings: Option<&starriver_kernel::system_prompt::PromptSettings>,
 ) -> String {
-    match settings.and_then(|settings| settings.response_language.as_deref()) {
+    let default = match settings.and_then(|settings| settings.response_language.as_deref()) {
         Some(lang) if !lang.trim().is_empty() => format!(
             "Write all user-facing replies and plan documents in {lang}. \
              Quote code, identifiers and error output verbatim."
         ),
         _ => "Write user-facing replies in the language of the user's messages.".into(),
-    }
+    };
+    crate::prompt_override::section_override("language").unwrap_or(default)
 }
 
 /// Text of the `communication` resident (order 20): the working-agreement
@@ -283,7 +307,7 @@ pub fn register_settings_residents(
             },
         )
         .ok();
- // `-99` harness:source resident (includeHarnessSource parity):
+    // `-99` harness:source resident (includeHarnessSource parity):
     // declares the checkout path for OSS/checkout run forms; absent
     // settings → empty → no section.
     let source = system_prompts
@@ -315,7 +339,7 @@ pub fn register_settings_residents(
             },
         )
         .ok();
- // `language` resident (order 10, parity): follow the user's
+    // `language` resident (order 10, parity): follow the user's
     // message language; `prompt.response_language` pins it.
     let language = system_prompts
         .section(
@@ -331,7 +355,9 @@ pub fn register_settings_residents(
         )
         .ok();
     // `communication` resident (order 20): platform working-agreement rules,
-    // unconditional (not part of the persona settings).
+    // unconditional (not part of the persona settings). Dynamic so a
+    // `communication.md` override file lands on the next assembly without a
+    // restart.
     let communication = system_prompts
         .section(
             ctx,
@@ -339,7 +365,10 @@ pub fn register_settings_residents(
                 name: "communication".into(),
                 order: 20,
                 complete: false,
-                text: SectionText::Static(COMMUNICATION_SECTION.into()),
+                text: SectionText::Dynamic(Arc::new(|_| {
+                    crate::prompt_override::section_override("communication")
+                        .unwrap_or_else(|| COMMUNICATION_SECTION.to_string())
+                })),
             },
         )
         .ok();
@@ -442,16 +471,16 @@ pub struct PluginKernel {
     pub plan_review_bridge: Arc<crate::plan_review_bridge::PlanReviewBridge>,
     /// WI-93: shared PTY registry handle (background terminal panel).
     pub(crate) terminal_service: std::sync::Arc<crate::terminal::TerminalService>,
+    /// Shared browser session registry (kill_all at shutdown; desktop panel
+    /// parity later).
+    pub(crate) browser_service: std::sync::Arc<starriver_browser::BrowserService>,
     /// WI-103: per-agent routes switched through `set_agent_active_model`
     /// while a turn may still be running. The execute path clears an
     /// agent's entry once it seeded the run from the profile (the two then
     /// agree), and the `agent/request` rewrite listener registered per
     /// session applies a pending entry to every subsequent LLM call.
-    desired_routes: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<String, (String, String, Option<u64>)>,
-        >,
-    >,
+    desired_routes:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, (String, String, Option<u64>)>>>,
 }
 
 impl PluginKernel {
@@ -680,17 +709,12 @@ impl PluginKernel {
         let _factory_handle = registry
             .set_factory(Arc::clone(&loop_service) as Arc<dyn AgentFactory>)
             .unwrap();
-        // WI-16: pending-approval timeout comes from settings (unset → the
-        // bridge default; 0 → wait indefinitely).
-        let approval_timeout = match settings.agent.approval_timeout_secs {
-            None => Some(crate::approval_bridge::DEFAULT_APPROVAL_TIMEOUT),
-            Some(0) => None,
-            Some(secs) => Some(std::time::Duration::from_secs(secs)),
-        };
-        let approval_bridge = Arc::new(crate::approval_bridge::ApprovalBridge::with_timeout(
-            Arc::clone(&registry) as Arc<dyn starriver_kernel::agent::AgentRegistry>,
-            approval_timeout,
-        ));
+        // Approvals wait indefinitely (reference parity): a request settles
+        // only on an answer or a dropped client channel — never a clock.
+        let approval_bridge = Arc::new(crate::approval_bridge::ApprovalBridge::new(Arc::clone(
+            &registry,
+        )
+            as Arc<dyn starriver_kernel::agent::AgentRegistry>));
         let _bridge_handle = approval_bridge.register(&bus);
         // WI-67 (user-questions slice): agent-initiated questions surface as
         // UiEvents through the same session-event chain as approvals.
@@ -725,9 +749,10 @@ impl PluginKernel {
         let _hooks_pre_trigger = bus.on_waterfall::<ToolsPreExecute, _>(move |event, next| {
             let hooks_pre = Arc::clone(&hooks_pre);
             Box::pin(async move {
-                let params = starriver_kernel::json::JsonValue::from_value(&event.execution.arguments)
-                    .ok()
-                    .and_then(|v| v.to_json_string().ok());
+                let params =
+                    starriver_kernel::json::JsonValue::from_value(&event.execution.arguments)
+                        .ok()
+                        .and_then(|v| v.to_json_string().ok());
                 let working_dir = event
                     .execution
                     .cwd
@@ -835,8 +860,7 @@ impl PluginKernel {
                         format!(r#"{{"ok":true,"value":{value}}}"#)
                     }
                     ToolExecutionResult::Failure { error, .. } => {
-                        let message =
-                            serde_json::json!(error.message.clone()).to_string();
+                        let message = serde_json::json!(error.message.clone()).to_string();
                         format!(r#"{{"ok":false,"error":{message}}}"#)
                     }
                 };
@@ -911,15 +935,61 @@ impl PluginKernel {
         // (agent.bash_timeout_secs default 120, agent.bash_timeout_max_secs
         // hard cap 1800).
         let bash_limits = crate::tools::bash::BashTimeoutLimits {
-            default_secs: settings.agent.bash_timeout_secs.unwrap_or(
-                crate::tools::bash::DEFAULT_BASH_TIMEOUT_SECS,
-            ),
-            max_secs: settings.agent.bash_timeout_max_secs.unwrap_or(
-                crate::tools::bash::DEFAULT_BASH_TIMEOUT_MAX_SECS,
-            ),
+            default_secs: settings
+                .agent
+                .bash_timeout_secs
+                .unwrap_or(crate::tools::bash::DEFAULT_BASH_TIMEOUT_SECS),
+            max_secs: settings
+                .agent
+                .bash_timeout_max_secs
+                .unwrap_or(crate::tools::bash::DEFAULT_BASH_TIMEOUT_MAX_SECS),
         };
+        // BUG-157: settings-provided tool environment (agent.tool_env),
+        // expanded against the daemon process env once at registration —
+        // e.g. `{ "PATH": "$HOME/.cargo/bin:$PATH" }` makes a headless
+        // daemon's bash tool see the user toolchain without launch-time
+        // env plumbing.
+        let bash_tool_env = settings
+            .agent
+            .tool_env
+            .as_ref()
+            .map(crate::tools::bash::expand_tool_env);
+        // browser parity: first-party CDP browser sessions shared across
+        // calls (settings-tunable; an invalid viewport warns and keeps the
+        // default rather than failing boot).
+        let browser_config = {
+            let mut config = starriver_browser::BrowserServiceConfig::default();
+            config.browser_path = settings.browser.browser_path.clone();
+            config.headless = settings.browser.headless.unwrap_or(config.headless);
+            if let Some(spec) = settings.browser.viewport.as_deref() {
+                match starriver_browser::axtree::parse_viewport(Some(spec)) {
+                    Ok(viewport) => config.viewport = viewport,
+                    Err(e) => {
+                        tracing::warn!(viewport = %spec, error = %e, "invalid browser.viewport, keeping default")
+                    }
+                }
+            }
+            config.idle_timeout_secs = settings
+                .browser
+                .idle_timeout_secs
+                .unwrap_or(config.idle_timeout_secs);
+            config.max_sessions = settings.browser.max_sessions.unwrap_or(config.max_sessions);
+            config
+        };
+        let browser_service = Arc::new(starriver_browser::BrowserService::new(browser_config));
+        let browser_service_handle = Arc::clone(&browser_service);
+        let browser_defs = crate::tools::browser::browser_definitions(
+            Arc::clone(&browser_service),
+            crate::attachments::open_attachment_store(),
+        );
         for mut definition in [
-            crate::tools::bash::bash_definition_with_limits(bash_limits),
+            crate::tools::bash::bash_definition_with_env(bash_limits, bash_tool_env),
+            // BUG-155: tool-level skill loading — prose trigger lines
+            // measured 0 loads in ~40 harness2 rollouts. The executors
+            // read the same cell the always-on resident reads; before the
+            // host attaches they fail with SKILLS_UNAVAILABLE.
+            crate::tools::skill::skill_list_definition(Arc::clone(&skills_cell)),
+            crate::tools::skill::skill_load_definition(Arc::clone(&skills_cell)),
             crate::tools::read::read_definition(),
             crate::tools::write::write_definition(),
             crate::tools::edit::edit_definition(),
@@ -935,8 +1005,11 @@ impl PluginKernel {
             crate::tools::plan::plan_write_definition(),
             crate::tools::code_runtime::python_exec_definition(),
             crate::tools::code_runtime::e2b_run_definition(),
-        ] {
- // spill parity: oversized outputs are persisted and replaced
+        ]
+        .into_iter()
+        .chain(browser_defs)
+        {
+            // spill parity: oversized outputs are persisted and replaced
             // by a summary for every tool that has no custom finalizer.
             // WI-10: the threshold is settings-tunable (agent.spill_threshold_bytes).
             if definition.finalize_content.is_none() {
@@ -950,7 +1023,7 @@ impl PluginKernel {
             }
             let _ = tools.register(definition);
         }
- // tool-guide parity: every first-party tool family carries a
+        // tool-guide parity: every first-party tool family carries a
         // `<tool>:guide` division-of-labor section in the reserved 100..=199
         // band (search with grep — not shell grep; inspect with read — not
         // cat; find with glob; edit over wholesale write; PTY hygiene;
@@ -1094,7 +1167,7 @@ impl PluginKernel {
                 }))
             }),
         );
- // terminal parity: persistent PTY sessions shared across calls.
+        // terminal parity: persistent PTY sessions shared across calls.
         let terminal_service = Arc::new(crate::terminal::TerminalService::new());
         let terminal_service_handle = Arc::clone(&terminal_service);
         for definition in
@@ -1194,7 +1267,7 @@ impl PluginKernel {
                     id: MessageId(format!("lsp-diag-{call_id}")),
                     role: MessageRole::User,
                     content: vec![ContentBlock::Text(summary)],
-                    source: MessageSource::User,
+                    source: MessageSource::user(),
                 });
                 Ok(decision)
             })
@@ -1203,9 +1276,8 @@ impl PluginKernel {
             ctx,
             registry,
             terminal_service: terminal_service_handle,
-            desired_routes: Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            browser_service: browser_service_handle,
+            desired_routes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             loop_service,
             persistence,
             sessions,
@@ -1243,6 +1315,12 @@ impl PluginKernel {
     /// the per-agent pre-step listener is registered per publication).
     pub fn plan_controller(&self) -> Arc<crate::plan_mode::PlanModeController> {
         Arc::clone(&self.plan_controller)
+    }
+
+    /// The active execution profile, if set (Plan strict-lock checks on the
+    /// respond_plan_review path read this).
+    pub fn execution_mode(&self) -> Option<crate::execution_mode::ExecutionMode> {
+        *self.execution_mode.lock().unwrap()
     }
 
     /// Upsert one agent-preset composition into the loop's registry so
@@ -1449,7 +1527,11 @@ impl PluginKernel {
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 agent_name.to_string(),
-                (provider.to_string(), model.to_string(), max_tokens.map(|v| v as u64)),
+                (
+                    provider.to_string(),
+                    model.to_string(),
+                    max_tokens.map(|v| v as u64),
+                ),
             );
     }
 
@@ -1464,7 +1546,10 @@ impl PluginKernel {
         seeded_provider: Option<&str>,
         seeded_model: Option<&str>,
     ) {
-        let mut routes = self.desired_routes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut routes = self
+            .desired_routes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let matches_seed = routes.get(agent_name).is_some_and(|(p, m, _)| {
             Some(p.as_str()) == seeded_provider && Some(m.as_str()) == seeded_model
         });
@@ -1535,7 +1620,17 @@ impl PluginKernel {
         for definition in definitions {
             let name = definition.name.clone();
             match self.tools.register(definition) {
-                Ok(handle) => registered.push((name, handle)),
+                Ok(handle) => {
+                    // WI-266: MCP tools may declare a widget via the result's
+                    // `_meta.ui`; the pure hook surfaces it as presentation meta
+                    // (model never sees it). Re-discovery overwrites by name; a
+                    // hook left for an unregistered name is simply never called.
+                    self.tools.register_presentation_meta(
+                        &name,
+                        crate::mcp::definition::mcp_ui_presentation_meta(),
+                    );
+                    registered.push((name, handle))
+                }
                 Err(error) => {
                     for (_, handle) in registered.drain(..) {
                         handle.dispose_async().await;
@@ -1649,6 +1744,8 @@ impl PluginKernel {
             None,
             None,
             None,
+            // Host-generated runs carry no client correlation (WI-216).
+            None,
         )
         .await
     }
@@ -1676,29 +1773,32 @@ impl PluginKernel {
         images: Vec<starriver_kernel::llm::ContentBlock>,
         agent_preset: Option<String>,
         permission_preset: Option<crate::preset::Preset>,
-        // 逐字节实时一致（开放回合快照流）：Some 时中继对结构事件计算
-        // 开放回合投影并广播 TraceSnapshot；None 保持既有行为。
+        // Byte-for-byte live consistency (open-turn snapshot stream): when Some,
+        // the relay computes the open-turn projection on structural events and
+        // broadcasts TraceSnapshot; None keeps the existing behavior.
         trace: Option<TraceSnapContext>,
+        // WI-216: the submitter's correlation id — rides the logged user
+        // message (`MessageSource::User { rpc_id }`) so the UiEvent bridge
+        // can emit `UserMessageCommitted` and the submitting surface can
+        // retire its optimistic echo. None on host-generated runs.
+        client_request_id: Option<String>,
     ) -> anyhow::Result<KernelExecution> {
         let resume = session_id.is_some();
         let id = session_id
             .map(SessionId)
             .unwrap_or_else(|| SessionId(uuid::Uuid::new_v4().to_string()));
         let mut agent_options = self.default_agent_options(model);
-        // Text-only override (WI-1 P2, WI-152 S3): the log still carries
-        // Image blocks (history renders thumbnails), but the request-time
-        // projection must never put image data on the wire — every image
-        // goes cold and the model sees a metadata placeholder instead.
-        if let Some((max_images, max_request_bytes)) =
-            meta.as_ref().and_then(|m| m.image_hot_override)
-        {
+        // Declared-text-only model (per-model declaration): request assembly must
+        // reject any image block with an explicit error — the declaration is
+        // a claim about the endpoint, and this enforces it before the wire.
+        // The budgets are inert here (the reject check short-circuits before
+        // projection); only the flag matters.
+        if meta.as_ref().is_some_and(|m| m.reject_images) {
             agent_options.image_projection = Some(starriver_kernel::agent::ImageProjectionConfig {
-                max_images,
-                max_request_bytes,
-                // A zero in EITHER dimension disables images (WI-160):
-                // reload pulls could never ride, so placeholders must not
-                // advertise them (WI-152 S2 wording on the (0, 0) stamp).
-                allow_reload: !(max_images == 0 || max_request_bytes == 0),
+                max_images: 0,
+                max_request_bytes: 0,
+                allow_reload: false,
+                reject_images: true,
             });
         }
         // The execution-mode preset has already been pushed by the host into
@@ -1750,18 +1850,14 @@ impl PluginKernel {
                 "sandbox/mode",
                 starriver_kernel::json::JsonValue::Object(vec![(
                     "mode".into(),
-                    starriver_kernel::json::JsonValue::String(
-                        preset.sandbox.as_str().into(),
-                    ),
+                    starriver_kernel::json::JsonValue::String(preset.sandbox.as_str().into()),
                 )]),
             );
             let _ = session.append(
                 "approval/policy",
                 starriver_kernel::json::JsonValue::Object(vec![(
                     "policy".into(),
-                    starriver_kernel::json::JsonValue::String(
-                        preset.approval.as_str().into(),
-                    ),
+                    starriver_kernel::json::JsonValue::String(preset.approval.as_str().into()),
                 )]),
             );
         }
@@ -1803,15 +1899,27 @@ impl PluginKernel {
                     );
                 }
                 let confirmed = !crate::plan_mode::effective_plan_mode(&session);
+                // Sandbox: planning is forced read-only; a confirmed (approved
+                // exit) session re-stamps its FOLDED sandbox when that is
+                // within the Plan profile's allowed set — a review-card preset
+                // (e.g. danger-full-access) must survive turn restarts — and
+                // falls back to workspace-write to heal read-only residue.
+                let sandbox_stamp = if confirmed {
+                    match starriver_kernel::sandbox::effective_sandbox_mode(&session) {
+                        Some(
+                            mode @ (starriver_kernel::sandbox::SandboxMode::WorkspaceWrite
+                            | starriver_kernel::sandbox::SandboxMode::DangerFullAccess),
+                        ) => mode.as_str().to_string(),
+                        _ => "workspace-write".to_string(),
+                    }
+                } else {
+                    "read-only".to_string()
+                };
                 let _ = session.append(
                     "sandbox/mode",
                     starriver_kernel::json::JsonValue::Object(vec![(
                         "mode".into(),
-                        starriver_kernel::json::JsonValue::String(if confirmed {
-                            "workspace-write".into()
-                        } else {
-                            "read-only".into()
-                        }),
+                        starriver_kernel::json::JsonValue::String(sandbox_stamp),
                     )]),
                 );
                 // Approval: the planning phase stays hard-locked to Manual.
@@ -1938,7 +2046,8 @@ impl PluginKernel {
         // Register listeners synchronously so no event is missed between the
         // publication above and the followup below.
         let mut stream = bridge::subscribe_ui_events(&bus, &agent);
-        // 逐字节实时一致：结构事件后把开放回合投影作为快照广播（Some 时）。
+        // Byte-for-byte live consistency: broadcast the open-turn projection as
+        // a snapshot after structural events (when Some).
         let mut snap_source = trace.as_ref().map(|ctx| TraceSnapSource {
             session_id: id.0.clone(),
             ctx: ctx.clone(),
@@ -1976,8 +2085,9 @@ impl PluginKernel {
                                     break;
                                 }
                             }
-                            // Compaction 重写历史：递增投影世代（客户端据此全量重拉），
-                            // 本事件自身不产快照。
+                            // Compaction rewrites history: bump the projection
+                            // generation (clients full-repull on it); this event
+                            // itself produces no snapshot.
                             if matches!(event, UiEvent::Compaction { .. }) {
                                 if let Some(s) = snap_source.as_mut() {
                                     s.bump_epoch();
@@ -2034,9 +2144,11 @@ impl PluginKernel {
                 }
             }
         });
-        // 逐字节实时一致：独立会话账本快照任务（user/message 即时、250ms 去抖、
-        // turn/end 终帧）——UiEvent 中继触发不到 user/message，会让用户消息与
-        // 首个思考行延迟到首个工具/正文事件（实测 30s+）。
+        // Byte-for-byte live consistency: an independent session-ledger snapshot
+        // task (user/message immediate, 250ms debounce, turn/end final frame) —
+        // the UiEvent relay never fires for user/message, which would delay the
+        // user message and first thinking row until the first tool/text event
+        // (measured 30s+).
         if let Some(ctx) = trace {
             tokio::spawn(Self::run_trace_snapshot_task(
                 bus.clone(),
@@ -2060,16 +2172,20 @@ impl PluginKernel {
             id: starriver_kernel::llm::MessageId(uuid::Uuid::new_v4().to_string()),
             role: starriver_kernel::llm::MessageRole::User,
             content,
-            source: starriver_kernel::llm::MessageSource::User,
+            source: starriver_kernel::llm::MessageSource::User {
+                rpc_id: client_request_id,
+            },
         });
         Ok(KernelExecution { handle })
     }
 
-    /// 逐字节实时一致：会话账本变更 → 开放回合投影快照（250ms 去抖广播）。
-    /// 独立于 UiEvent 中继：user/message 等账本事件不产生 UiEvent（translate
-    /// 丢弃），中继触发会让「用户消息+首个思考行」延迟到首个工具/正文事件
-    /// （实测 30s+）。这里以会话总线为准，250ms 内的变更合并为一次快照；
-    /// turn/end 发终帧后退出。
+    /// Byte-for-byte live consistency: session-ledger change → open-turn
+    /// projection snapshot (250ms debounced broadcast). Independent of the
+    /// UiEvent relay: ledger events like user/message produce no UiEvent
+    /// (translate drops them), so relay-triggering would delay the user message
+    /// + first thinking row until the first tool/text event (measured 30s+).
+    /// This rides the session bus instead, coalescing changes within 250ms into
+    /// one snapshot; it exits after emitting the turn/end final frame.
     #[allow(clippy::too_many_arguments)]
     async fn run_trace_snapshot_task(
         bus: cordis_rslite::EventBus,
@@ -2127,7 +2243,6 @@ impl PluginKernel {
         }
     }
 
-
     fn default_agent_options(&self, model: Option<String>) -> AgentOptions {
         let caller = AgentOptions {
             compaction_tuning: None,
@@ -2147,7 +2262,7 @@ impl PluginKernel {
             Some("coding"),
             caller,
         );
- // WI-159: cold/hot image projection — request budgets
+        // WI-159: cold/hot image projection — request budgets
         // (count cap + base64 wire bytes); the host bridges the attachment
         // store for hot resolution and byte accounting.
         options.image_projection = Some(starriver_kernel::agent::ImageProjectionConfig {
@@ -2159,6 +2274,7 @@ impl PluginKernel {
                 starriver_kernel::agent::ImageProjectionConfig::default_max_request_bytes,
             ),
             allow_reload: true,
+            reject_images: false,
         });
         options.image_resolver = self
             .ctx
@@ -2191,9 +2307,15 @@ impl PluginKernel {
             provider_entry_for(&settings, m).map(|p| p.id.clone())
         });
         options.provider = Some(owning_provider.unwrap_or_else(|| self.default_provider()));
+        // WI-254: the composite `providerId/variantId` key named the provider
+        // (exact BUG-43 match above); the wire model must stay the bare
+        // variant — strip the prefix once the provider is resolved.
+        if let Some((_, variant)) = model.as_deref().and_then(|m| m.split_once('/')) {
+            options.model = Some(variant.to_string());
+        }
         // BUG-143: a null-model run used to carry the caller/preset's literal
         // "mock" to the wire (provider = first registered → the provider
-        // answered "model not found", e.g. Zhipu 1211 模型不存在 on scheduled
+        // answered "model not found", e.g. Zhipu 1211 "model does not exist" on scheduled
         // Run Now). A run that reaches the wire without a concrete model now
         // resolves its provider's default model; the literal placeholder only
         // survives for the mock provider itself (tests).
@@ -2237,12 +2359,20 @@ impl PluginKernel {
         // exactly the preset-era behavior.
         if options.context_window.is_none() {
             let settings = crate::settings::load_settings();
-            if let Some(model_id) = options.model.as_deref() {
-                if let Some(window) = provider_entry_for(&settings, model_id)
-                    .map(|p| p.generation_config().context_window)
-                {
-                    options.context_window = Some(window as u64);
-                }
+            // WI-254: prefer the caller's composite key (exact provider) —
+            // the normalized options.model is a bare variant and the
+            // settings-order scan may name a different catalog that lists
+            // the same variant. Bare/None callers fall back to the
+            // BUG-143-filled effective model.
+            let route_key = model
+                .as_deref()
+                .filter(|m| m.contains('/'))
+                .or(options.model.as_deref());
+            if let Some(window) = route_key
+                .and_then(|m| provider_entry_for(&settings, m))
+                .map(|p| p.generation_config().context_window)
+            {
+                options.context_window = Some(window as u64);
             }
         }
         let mcp_names = self.mcp_tool_names();
@@ -2293,7 +2423,7 @@ fn apply_visible_tool_policies(
     match options.visible_tools.as_mut() {
         // An explicit whitelist is extended with MCP names.
         Some(visible) => visible.extend(mcp_names.iter().cloned()),
- // No whitelist = every registered tool is visible (registry
+        // No whitelist = every registered tool is visible (registry
         // contract) — MCP tools included, they are registered too. Never
         // materialize a list here: None → Some([mcp…]) would HIDE every
         // builtin tool (read/bash/exit_plan_mode…) the moment any MCP server
@@ -2335,7 +2465,7 @@ impl PluginKernel {
         if let Some(provider) = provider {
             options.provider = Some(provider);
         } else if let Some((inherited_provider, inherited_model)) = inherited {
- // parent-inheritance parity: an unbound template runs the
+            // parent-inheritance parity: an unbound template runs the
             // child on the calling agent's live route instead of the preset
             // placeholder.
             options.provider = Some(inherited_provider);
@@ -2357,7 +2487,7 @@ impl PluginKernel {
             id: starriver_kernel::llm::MessageId(uuid::Uuid::new_v4().to_string()),
             role: starriver_kernel::llm::MessageRole::User,
             content: vec![starriver_kernel::llm::ContentBlock::Text(prompt)],
-            source: starriver_kernel::llm::MessageSource::User,
+            source: starriver_kernel::llm::MessageSource::user(),
         });
         let mut text = String::new();
         while let Some(event) = stream.recv().await {
@@ -2511,6 +2641,22 @@ pub mod bridge {
                 let Ok(message) = Message::from_json(event.data.clone()) else {
                     return Vec::new();
                 };
+                // WI-216: a prompt carrying the submitter's correlation id
+                // receipts as UserMessageCommitted — the submitting surface
+                // retires its optimistic echo by stamping the carried seq.
+                // Host-generated turns (rpc_id None) emit nothing.
+                if let starriver_kernel::llm::MessageSource::User {
+                    rpc_id: Some(rpc_id),
+                } = &message.source
+                {
+                    return vec![UiEvent::UserMessageCommitted {
+                        version: UiEvent::VERSION,
+                        session_id: session_id.into(),
+                        rpc_id: rpc_id.clone(),
+                        message_id: message.id.0.clone(),
+                        seq: event.seq,
+                    }];
+                }
                 let starriver_kernel::llm::MessageSource::Plugin { plugin, form } = &message.source
                 else {
                     return Vec::new();
@@ -2645,7 +2791,7 @@ pub mod bridge {
                 // shadowing the original, which stays in the log). That is
                 // not new activity: forwarding it as a fresh
                 // `UiEvent::ToolResult` made the desktop render an orphan
-                // "Tool / 成功" card no live ToolCallStart could pair with.
+                // "Tool / success" card no live ToolCallStart could pair with.
                 // Fresh results ride `Some(Append)` and keep flowing.
                 if matches!(
                     event.surface_op,
@@ -2698,7 +2844,7 @@ pub mod bridge {
             }
             "compaction/summary" => {
                 // Context compaction checkpoint landed: surface the fold row
- // with the checkpoint Markdown (compaction/summary
+                // with the checkpoint Markdown (compaction/summary
                 // parity). start/end bookkeeping events stay silent.
                 let summary = event
                     .data
@@ -2822,7 +2968,7 @@ mod tests {
     /// BUG-147: compaction prune rewrites an old tool result in place
     /// (SurfaceOp::Replace). The relay must not surface that rewrite as a
     /// fresh UiEvent::ToolResult — the desktop rendered it as an orphan
-    /// "Tool / 成功" card no live ToolCallStart could pair with. Fresh
+    /// "Tool / success" card no live ToolCallStart could pair with. Fresh
     /// (Append) results keep flowing with their call identity.
     #[test]
     fn translate_drops_prune_rewritten_tool_results() {
@@ -2876,6 +3022,76 @@ mod tests {
             }
             other => panic!("expected ToolResult, got {other:?}"),
         }
+    }
+
+    /// WI-216: a durable user/message whose source carries the submitter's
+    /// correlation id receipts as `UserMessageCommitted` (with the ledger
+    /// seq the archive projections use). Host-generated prompts
+    /// (`rpc_id: None`) and non-user messages emit nothing — the relay's
+    /// user/message handling must stay silent for them.
+    #[test]
+    fn translate_user_message_rpc_id_receipts_commit() {
+        use starriver_kernel::llm::{ContentBlock, Message, MessageId, MessageRole, MessageSource};
+        use starriver_kernel::session::{SessionEvent, SurfaceOp};
+
+        let event = |source: MessageSource| SessionEvent {
+            seq: 42,
+            time: 0,
+            event_type: "user/message".into(),
+            data: Message {
+                id: MessageId("m-wi216".into()),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text("分析Anthropic格式".into())],
+                source,
+            }
+            .to_json()
+            .unwrap(),
+            surface_op: Some(SurfaceOp::Append),
+            source_event_seqs: Vec::new(),
+        };
+
+        // Correlated prompt → exactly one receipt carrying the ids + seq.
+        let out = bridge::translate(
+            &event(MessageSource::User {
+                rpc_id: Some("rpc-echo-1".into()),
+            }),
+            "s1",
+        );
+        assert_eq!(out.len(), 1, "correlated prompt must receipt exactly once");
+        match &out[0] {
+            UiEvent::UserMessageCommitted {
+                session_id,
+                rpc_id,
+                message_id,
+                seq,
+                ..
+            } => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(rpc_id, "rpc-echo-1");
+                assert_eq!(message_id, "m-wi216");
+                assert_eq!(*seq, 42);
+            }
+            other => panic!("expected UserMessageCommitted, got {other:?}"),
+        }
+
+        // Host-generated prompt (no correlation id) → silent.
+        assert!(
+            bridge::translate(&event(MessageSource::user()), "s1").is_empty(),
+            "uncorrelated user messages must not receipt"
+        );
+        // Plugin-owned messages still take the InstructionsBudget path, not
+        // the receipt path.
+        assert!(
+            bridge::translate(
+                &event(MessageSource::Plugin {
+                    plugin: "agent-instructions".into(),
+                    form: None,
+                }),
+                "s1",
+            )
+            .is_empty(),
+            "untruncated plugin messages emit nothing"
+        );
     }
 
     /// WI-35: a truncated instructions owned-message surfaces as an
@@ -3097,6 +3313,296 @@ mod tests {
         assert_eq!(settings_max_tokens_for(&settings, "nope"), None);
     }
 
+    /// WI-254 regression: the same variant id listed under TWO providers
+    /// (built-in `qwen` preset first, custom `bailian` second). The host
+    /// execute path forwards the agent profile's composite
+    /// `providerId/variantId`; the kernel must exact-match the named
+    /// provider (BUG-43), ride ITS adapter, keep the bare variant on the
+    /// wire, and take max_tokens/context_window from the named entry —
+    /// not from whichever catalog happens to list the variant first.
+    #[tokio::test]
+    async fn composite_model_key_binds_the_named_provider() {
+        crate::testutil::with_temp_home(|home| {
+            let dir = home.join(".starriver");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("settings.yaml"),
+                "---\nllm:\n  providers:\n    - id: qwen\n      name: QWen\n      model_type: cloud\n      provider_type: openai-compat\n      base_url: https://q.example/v1\n      default_model: qwen3.8-max\n      models:\n        - id: qwen3.8-max\n          name: qwen3.8-max\n        - id: qwen4-max\n          name: qwen4-max\n    - id: bailian\n      name: bailian\n      model_type: cloud\n      provider_type: openai-compat\n      base_url: https://b.example/v1\n      default_model: qwen4-max\n      max_tokens: 128000\n      context_window: 1000000\n      models:\n        - id: qwen4-max\n          name: qwen4-max\n",
+            )
+            .unwrap();
+
+            let (bus, ctx) = bus_and_ctx();
+            let persistence = temp_persistence(&bus);
+            let kernel = PluginKernel::new(ctx, bus, persistence);
+
+            // Composite key: the profile-named provider wins.
+            let options = kernel.default_agent_options(Some("bailian/qwen4-max".into()));
+            assert_eq!(options.provider.as_deref(), Some("bailian"));
+            assert_eq!(options.model.as_deref(), Some("qwen4-max"));
+            assert_eq!(options.max_tokens, Some(128000));
+            assert_eq!(options.context_window, Some(1000000));
+
+            // Bare variant keeps the legacy settings-order scan fallback.
+            let options = kernel.default_agent_options(Some("qwen4-max".into()));
+            assert_eq!(options.provider.as_deref(), Some("qwen"));
+            assert_eq!(options.model.as_deref(), Some("qwen4-max"));
+        });
+    }
+
+    /// BUG-203 (WI-254) branch matrix fixture: TWO catalogs list the same
+    /// variant `qwen4-max` — built-in `qwen` FIRST (max_tokens 4096, window
+    /// 200000), custom `bailian` SECOND (max_tokens 128000, window 1000000).
+    /// A bare variant must ride the settings-order winner (`qwen`); a
+    /// composite `bailian/...` must ride the named provider instead.
+    const TWO_CATALOG_SETTINGS: &str = "---\nllm:\n  providers:\n    - id: qwen\n      name: QWen\n      model_type: cloud\n      provider_type: openai-compat\n      base_url: https://q.example/v1\n      default_model: qwen3.8-max\n      max_tokens: 4096\n      context_window: 200000\n      models:\n        - id: qwen3.8-max\n          name: qwen3.8-max\n        - id: qwen4-max\n          name: qwen4-max\n    - id: bailian\n      name: bailian\n      model_type: cloud\n      provider_type: openai-compat\n      base_url: https://b.example/v1\n      default_model: qwen4-max\n      max_tokens: 128000\n      context_window: 1000000\n      models:\n        - id: qwen4-max\n          name: qwen4-max\n";
+
+    fn write_settings(home: &std::path::Path, yaml: &str) {
+        let dir = home.join(".starriver");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.yaml"), yaml).unwrap();
+    }
+
+    fn make_kernel() -> PluginKernel {
+        let (bus, ctx) = bus_and_ctx();
+        let persistence = temp_persistence(&bus);
+        PluginKernel::new(ctx, bus, persistence)
+    }
+
+    #[tokio::test]
+    async fn composite_key_binds_named_provider_and_strips_the_wire_model() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            let options = kernel.default_agent_options(Some("bailian/qwen4-max".into()));
+            // Named provider wins over the first-listed catalog...
+            assert_eq!(options.provider.as_deref(), Some("bailian"));
+            // ...and the wire model is the BARE variant (prefix stripped).
+            assert_eq!(options.model.as_deref(), Some("qwen4-max"));
+        });
+    }
+
+    #[tokio::test]
+    async fn composite_key_takes_max_tokens_from_the_named_provider() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            let options = kernel.default_agent_options(Some("bailian/qwen4-max".into()));
+            // bailian's 128000, not qwen's 4096 (the settings-order winner).
+            assert_eq!(options.max_tokens, Some(128000));
+        });
+    }
+
+    #[tokio::test]
+    async fn composite_key_takes_context_window_from_the_named_provider() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            let options = kernel.default_agent_options(Some("bailian/qwen4-max".into()));
+            // The composite route_key resolves bailian's window, not the
+            // bare-variant scan's qwen window.
+            assert_eq!(options.context_window, Some(1000000));
+        });
+    }
+
+    #[tokio::test]
+    async fn bare_variant_keeps_the_settings_order_scan() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            let options = kernel.default_agent_options(Some("qwen4-max".into()));
+            // No provider named → first catalog listing the variant wins.
+            assert_eq!(options.provider.as_deref(), Some("qwen"));
+            assert_eq!(options.model.as_deref(), Some("qwen4-max"));
+            assert_eq!(options.max_tokens, Some(4096));
+            assert_eq!(options.context_window, Some(200000));
+        });
+    }
+
+    #[tokio::test]
+    async fn composite_with_unknown_provider_falls_back_to_the_variant_scan() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            // `nosuch` is not a configured provider: provider_entry_for's
+            // exact match misses, so the variant-only scan picks qwen; the
+            // prefix is still stripped off the wire model.
+            let options = kernel.default_agent_options(Some("nosuch/qwen4-max".into()));
+            assert_eq!(options.provider.as_deref(), Some("qwen"));
+            assert_eq!(options.model.as_deref(), Some("qwen4-max"));
+        });
+    }
+
+    #[tokio::test]
+    async fn composite_multi_slash_variant_strips_only_the_first_segment() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            // split_once('/') peels exactly one segment: provider `bailian`,
+            // wire model `a/b`. provider_entry_for's exact id match still wins.
+            let options = kernel.default_agent_options(Some("bailian/a/b".into()));
+            assert_eq!(options.provider.as_deref(), Some("bailian"));
+            assert_eq!(options.model.as_deref(), Some("a/b"));
+        });
+    }
+
+    #[tokio::test]
+    async fn none_model_does_not_strip_and_defaults_the_provider() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            // No override → nothing to split; the provider falls back to the
+            // first registered route (none here → "mock").
+            let options = kernel.default_agent_options(None);
+            assert_eq!(options.provider.as_deref(), Some("mock"));
+        });
+    }
+
+    #[tokio::test]
+    async fn bare_variant_unique_to_one_provider_binds_it() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            // qwen3.8-max lives only in the qwen catalog — unambiguous.
+            let options = kernel.default_agent_options(Some("qwen3.8-max".into()));
+            assert_eq!(options.provider.as_deref(), Some("qwen"));
+            assert_eq!(options.model.as_deref(), Some("qwen3.8-max"));
+        });
+    }
+
+    #[tokio::test]
+    async fn composite_empty_variant_resolves_the_provider_default_model() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            // `bailian/` splits to an empty wire model; the provider is still
+            // named exactly, and BUG-143 fills the empty model with bailian's
+            // default rather than sending a blank model to the wire.
+            let options = kernel.default_agent_options(Some("bailian/".into()));
+            assert_eq!(options.provider.as_deref(), Some("bailian"));
+            assert_eq!(options.model.as_deref(), Some("qwen4-max"));
+        });
+    }
+
+    #[tokio::test]
+    async fn composite_mock_variant_resolves_the_provider_default_model() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let kernel = make_kernel();
+            // A literal `mock` variant on a real provider is the BUG-143
+            // placeholder: strip names bailian, then the default replaces it.
+            let options = kernel.default_agent_options(Some("bailian/mock".into()));
+            assert_eq!(options.provider.as_deref(), Some("bailian"));
+            assert_eq!(options.model.as_deref(), Some("qwen4-max"));
+        });
+    }
+
+    // ── provider_entry_for: exact-match vs variant-scan decision ──────
+
+    #[test]
+    fn provider_entry_for_composite_exact_match_beats_settings_order() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let settings = crate::settings::load_settings();
+            assert_eq!(
+                provider_entry_for(&settings, "bailian/qwen4-max").map(|p| p.id.as_str()),
+                Some("bailian")
+            );
+        });
+    }
+
+    #[test]
+    fn provider_entry_for_bare_variant_uses_settings_order() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let settings = crate::settings::load_settings();
+            assert_eq!(
+                provider_entry_for(&settings, "qwen4-max").map(|p| p.id.as_str()),
+                Some("qwen")
+            );
+        });
+    }
+
+    #[test]
+    fn provider_entry_for_unknown_provider_falls_back_to_the_variant_scan() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let settings = crate::settings::load_settings();
+            assert_eq!(
+                provider_entry_for(&settings, "nosuch/qwen4-max").map(|p| p.id.as_str()),
+                Some("qwen")
+            );
+        });
+    }
+
+    #[test]
+    fn provider_entry_for_composite_still_names_a_provider_with_an_unlisted_variant() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let settings = crate::settings::load_settings();
+            // The exact provider-id match wins even if the variant is not in
+            // its catalog — the key NAMES the provider.
+            assert_eq!(
+                provider_entry_for(&settings, "bailian/not-listed").map(|p| p.id.as_str()),
+                Some("bailian")
+            );
+        });
+    }
+
+    #[test]
+    fn provider_entry_for_unknown_variant_and_provider_is_none() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, TWO_CATALOG_SETTINGS);
+            let settings = crate::settings::load_settings();
+            assert!(provider_entry_for(&settings, "nosuch/not-listed").is_none());
+            assert!(provider_entry_for(&settings, "no-such-model").is_none());
+        });
+    }
+
+    // ── BUG-203: generation-config routing edge branches ──────────────
+
+    /// Explicit `settings.agent.context_window` is forwarded by the preset,
+    /// so the `context_window.is_none()` route-key block is SKIPPED entirely.
+    const EXPLICIT_WINDOW_SETTINGS: &str = "---\nagent:\n  context_window: 55555\nllm:\n  providers:\n    - id: bailian\n      name: bailian\n      model_type: cloud\n      provider_type: openai-compat\n      base_url: https://b.example/v1\n      default_model: qwen4-max\n      context_window: 1000000\n      models:\n        - id: qwen4-max\n          name: qwen4-max\n";
+
+    #[tokio::test]
+    async fn explicit_settings_context_window_outranks_the_provider_route() {
+        crate::testutil::with_temp_home(|home| {
+            write_settings(home, EXPLICIT_WINDOW_SETTINGS);
+            let kernel = make_kernel();
+            let options = kernel.default_agent_options(Some("bailian/qwen4-max".into()));
+            // The preset already carried 55555 → the provider's 1000000 must
+            // NOT override it.
+            assert_eq!(options.context_window, Some(55555));
+        });
+    }
+
+    #[tokio::test]
+    async fn provider_without_a_window_gets_the_platform_default() {
+        crate::testutil::with_temp_home(|home| {
+            // A custom provider (not a builtin zhipu/glm route) that declares
+            // no window falls back to the platform default, not None.
+            write_settings(home, "---\nllm:\n  providers:\n    - id: custom\n      name: custom\n      model_type: cloud\n      provider_type: openai-compat\n      base_url: https://c.example/v1\n      default_model: m1\n      models:\n        - id: m1\n          name: m1\n");
+            let kernel = make_kernel();
+            let options = kernel.default_agent_options(Some("custom/m1".into()));
+            assert_eq!(
+                options.context_window,
+                Some(starriver_kernel::llm::DEFAULT_MODEL_CONTEXT_WINDOW as u64)
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn absent_provider_max_tokens_leaves_the_preset_value() {
+        crate::testutil::with_temp_home(|home| {
+            // bailian here declares NO max_tokens → settings_max_tokens_for
+            // returns None and the preset's value is not replaced by 128000.
+            write_settings(home, EXPLICIT_WINDOW_SETTINGS);
+            let kernel = make_kernel();
+            let options = kernel.default_agent_options(Some("bailian/qwen4-max".into()));
+            assert_ne!(options.max_tokens, Some(128000));
+        });
+    }
+
     /// BUG-43 regression: a `providerId/variantId` composite key NAMES its
     /// provider — when two provider catalogs list the same variant id, the
     /// named provider must win, not whichever entry happens to come first in
@@ -3162,7 +3668,7 @@ mod tests {
 
     #[test]
     fn visible_tool_policies_none_stays_none_when_mcp_present() {
- // None = everything visible (registry contract). Configuring an
+        // None = everything visible (registry contract). Configuring an
         // MCP server must NOT narrow the surface to MCP-only — that collapse
         // once hid read/bash/exit_plan_mode from every session.
         let options = AgentOptions {
@@ -3492,7 +3998,7 @@ mod tests {
         );
 
         // Language: follow-the-user by default; a configured language pins it
- // (`language`-section parity). Blank counts as unset.
+        // (`language`-section parity). Blank counts as unset.
         assert_eq!(
             language_section_text(None),
             "Write user-facing replies in the language of the user's messages."

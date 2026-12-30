@@ -4,7 +4,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use cordis_rslite::EventBus;
 use starriver_kernel::approval::{ApprovalOutcome, ApprovalRequestEvent};
@@ -13,10 +12,6 @@ use starriver_kernel::session::SessionId;
 use tokio::sync::oneshot;
 
 use starriver_kernel::agent::AgentRegistry;
-
-/// Default pending-approval timeout (WI-16): a request no client answers
-/// within this window is denied (`rejected` + `approval/timed-out` event).
-pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How many recent resolutions to remember for late-responder arbitration.
 const RESOLUTION_HISTORY: usize = 256;
@@ -52,60 +47,61 @@ impl ApprovalDecision {
 
 struct Pending {
     tx: oneshot::Sender<ApprovalDecision>,
+    /// WI-256: read-only metadata captured at claim time, so a rebuilt
+    /// plugin frame can re-render the exact approval card it lost.
+    info: PendingApprovalInfo,
 }
+
+/// WI-256: read-only projection of one pending approval, surfaced through
+/// `pluginTask.pendingApprovals` (ownership-gated). The decision channel
+/// (`tx`) never leaves the bridge — plugins present, the host arbitrates.
+#[derive(Debug, Clone)]
+pub struct PendingApprovalInfo {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub call_id: Option<String>,
+    pub reason: Option<String>,
+    /// Tool arguments as JSON text (same normalization as the approval/asked
+    /// audit event), capped at [`ARGUMENTS_PROJECTION_CAP`].
+    pub arguments: Option<String>,
+    /// True when `arguments` was truncated for the projection; the full
+    /// arguments remain in the persisted approval/asked audit event.
+    pub arguments_truncated: bool,
+    /// Claim time, milliseconds since epoch.
+    pub asked_at: u64,
+}
+
+/// Projection cap for one approval's arguments (the audit event keeps all).
+const ARGUMENTS_PROJECTION_CAP: usize = 16 * 1024;
 
 pub struct ApprovalBridge {
     registry: Arc<dyn AgentRegistry>,
     pending: Arc<Mutex<HashMap<String, Pending>>>,
     session_latest: Arc<Mutex<HashMap<String, String>>>,
-    /// Pending-approval timeout; `None` disables it (WI-16). Defaults to
-    /// [`DEFAULT_APPROVAL_TIMEOUT`].
-    timeout: Arc<Mutex<Option<Duration>>>,
     /// Recently resolved requests (first-wins arbitration record, WI-16):
     /// lets a late second responder learn the final decision.
     resolved: Arc<Mutex<VecDeque<(String, ApprovalDecision)>>>,
 }
 
-/// Await a pending decision with the WI-16 timeout: a request no client
-/// answers in time is denied (`rejected`). Returns the outcome, the decision
-/// when one arrived, and whether the timeout fired.
-async fn await_decision(
-    rx: oneshot::Receiver<ApprovalDecision>,
-    timeout: Option<Duration>,
-) -> (ApprovalOutcome, Option<ApprovalDecision>, bool) {
-    match timeout {
-        Some(limit) => match tokio::time::timeout(limit, rx).await {
-            Ok(Ok(decision)) => (decision.to_outcome(), Some(decision), false),
-            Ok(Err(_)) => (ApprovalOutcome::Cancelled, None, false),
-            Err(_) => (ApprovalOutcome::Rejected, None, true),
-        },
-        None => match rx.await {
-            Ok(decision) => (decision.to_outcome(), Some(decision), false),
-            Err(_) => (ApprovalOutcome::Cancelled, None, false),
-        },
+/// Await a pending decision. Approvals wait indefinitely (reference
+/// parity): only an actual decision or the client channel dropping
+/// (requester gone) settles the request — never a clock.
+async fn await_decision(rx: oneshot::Receiver<ApprovalDecision>) -> ApprovalOutcome {
+    match rx.await {
+        Ok(decision) => decision.to_outcome(),
+        Err(_) => ApprovalOutcome::Cancelled,
     }
 }
 
 impl ApprovalBridge {
     pub fn new(registry: Arc<dyn AgentRegistry>) -> Self {
-        Self::with_timeout(registry, Some(DEFAULT_APPROVAL_TIMEOUT))
-    }
-
-    /// Bridge with an explicit pending-request timeout (`None` = wait
-    /// indefinitely, the pre-WI-16 behavior).
-    pub fn with_timeout(registry: Arc<dyn AgentRegistry>, timeout: Option<Duration>) -> Self {
         Self {
             registry,
             pending: Arc::new(Mutex::new(HashMap::new())),
             session_latest: Arc::new(Mutex::new(HashMap::new())),
-            timeout: Arc::new(Mutex::new(timeout)),
             resolved: Arc::new(Mutex::new(VecDeque::new())),
         }
-    }
-
-    /// Retune the pending-request timeout (e.g. from a settings update).
-    pub fn set_timeout(&self, timeout: Option<Duration>) {
-        *self.timeout.lock().unwrap() = timeout;
     }
 
     /// The latest approval request id seen for a session (pending or
@@ -127,16 +123,30 @@ impl ApprovalBridge {
             .map(|(_, decision)| *decision)
     }
 
+    /// WI-256: pending approvals for one session, oldest first. Read-only
+    /// clone projection — the oneshot senders stay inside the bridge, so
+    /// querying can never resolve or disturb a waiting request.
+    pub fn pending_for_session(&self, session_id: &str) -> Vec<PendingApprovalInfo> {
+        let mut infos: Vec<PendingApprovalInfo> = self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.info.session_id == session_id)
+            .map(|p| p.info.clone())
+            .collect();
+        infos.sort_by_key(|i| i.asked_at);
+        infos
+    }
+
     pub fn register(&self, bus: &EventBus) -> cordis_rslite::EffectHandle {
         let pending = Arc::clone(&self.pending);
         let session_latest = Arc::clone(&self.session_latest);
         let registry = Arc::clone(&self.registry);
-        let timeout = Arc::clone(&self.timeout);
         bus.on_waterfall::<ApprovalRequestEvent, _>(move |event, _next| {
             let pending = Arc::clone(&pending);
             let session_latest = Arc::clone(&session_latest);
             let registry = Arc::clone(&registry);
-            let timeout = Arc::clone(&timeout);
             Box::pin(async move {
                 let req = event.req.clone();
                 if req.signal.as_ref().is_some_and(|s| s.is_cancelled()) {
@@ -146,7 +156,7 @@ impl ApprovalBridge {
                     return Ok(ApprovalOutcome::Unavailable);
                 };
                 // Find the newest unmatched approval/asked for this call
- // (-aligned: the audit pair is appended by the service).
+                // (-aligned: the audit pair is appended by the service).
                 let events = agent.session().events();
                 let claimed: std::collections::HashSet<String> =
                     pending.lock().unwrap().keys().cloned().collect();
@@ -188,34 +198,50 @@ impl ApprovalBridge {
                     return Ok(ApprovalOutcome::Unavailable);
                 };
                 let (tx, rx) = oneshot::channel();
-                pending.lock().unwrap().insert(id.clone(), Pending { tx });
+                // WI-256: capture the card metadata while `req` is in scope —
+                // a rebuilt plugin frame re-renders from this projection.
+                // Arguments normalize exactly like the approval/asked audit
+                // event (erased Value → JsonValue → JSON text).
+                let (arguments, arguments_truncated) = match &req.arguments {
+                    Some(value) => match JsonValue::from_value(value)
+                        .ok()
+                        .and_then(|json| json.to_json_string().ok())
+                    {
+                        Some(text) if text.len() > ARGUMENTS_PROJECTION_CAP => {
+                            let mut cut = ARGUMENTS_PROJECTION_CAP;
+                            while !text.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            (Some(text[..cut].to_string()), true)
+                        }
+                        Some(text) => (Some(text), false),
+                        None => (None, false),
+                    },
+                    None => (None, false),
+                };
+                let info = PendingApprovalInfo {
+                    request_id: id.clone(),
+                    session_id: req.agent_id.clone(),
+                    tool_name: req.tool_name.clone(),
+                    call_id: req.call_id.clone(),
+                    reason: req.reason.clone(),
+                    arguments,
+                    arguments_truncated,
+                    asked_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or_default(),
+                };
+                pending.lock().unwrap().insert(id.clone(), Pending { tx, info });
                 session_latest
                     .lock()
                     .unwrap()
                     .insert(req.agent_id.clone(), id.clone());
-                let limit = *timeout.lock().unwrap();
-                let (outcome, _decision, timed_out) = await_decision(rx, limit).await;
+                let outcome = await_decision(rx).await;
                 // The first-wins arbitration record is appended by `respond`
                 // itself, so every resolution path (protocol client, legacy
                 // approve, direct respond) is covered exactly once.
                 pending.lock().unwrap().remove(&id);
-                if timed_out {
-                    // WI-16: the timeout denies the request; the service
-                    // completes the audit pair (decided/rejected) and the
-                    // timeout itself is an explicit session event.
-                    let _ = agent.session().append(
-                        "approval/timed-out",
-                        JsonValue::Object(vec![
-                            ("id".into(), JsonValue::String(id.clone())),
-                            (
-                                "timeoutMs".into(),
-                                JsonValue::UInt(
-                                    limit.map(|d| d.as_millis() as u64).unwrap_or_default(),
-                                ),
-                            ),
-                        ]),
-                    );
-                }
                 Ok(outcome)
             })
         })
@@ -249,6 +275,18 @@ impl ApprovalBridge {
         }
         let _ = pending.tx.send(decision);
         true
+    }
+
+    /// WI-250: resolve the session's pending approval (if any) as
+    /// `Cancelled`. Used by `session.setPermissionPreset`: a preset switch
+    /// supersedes a still-waiting ask, and the agent retries the call under
+    /// the NEW policy (bypass re-runs silently allowed, manual re-asks)
+    /// instead of the switch dangling behind a decision nobody can make.
+    /// False when the session has no resolvable pending request.
+    pub fn cancel_session_pending(&self, session_id: &str) -> bool {
+        let id = self.session_latest.lock().unwrap().get(session_id).cloned();
+        let Some(id) = id else { return false };
+        self.respond(&id, ApprovalDecision::Cancel)
     }
 }
 
@@ -298,64 +336,44 @@ mod tests {
         ApprovalBridge::new(registry)
     }
 
-    // ── WI-16: pending timeout ──
-
-    #[tokio::test]
-    async fn timeout_denies_and_flags() {
-        let (_tx, rx) = oneshot::channel::<ApprovalDecision>();
-        let (outcome, decision, timed_out) =
-            await_decision(rx, Some(Duration::from_millis(20))).await;
-        assert_eq!(outcome, ApprovalOutcome::Rejected);
-        assert!(decision.is_none());
-        assert!(timed_out);
+    /// WI-256: test constructor for a pending slot with card metadata.
+    fn pending_slot(
+        tx: oneshot::Sender<ApprovalDecision>,
+        request_id: &str,
+        session_id: &str,
+    ) -> Pending {
+        Pending {
+            tx,
+            info: PendingApprovalInfo {
+                request_id: request_id.into(),
+                session_id: session_id.into(),
+                tool_name: "bash".into(),
+                call_id: Some("call-1".into()),
+                reason: Some("needs network".into()),
+                arguments: Some("{\"command\":\"ls\"}".into()),
+                arguments_truncated: false,
+                asked_at: 1_000,
+            },
+        }
     }
 
+    // ── wait semantics: a decision wins, a dropped channel cancels, no clock ──
+
     #[tokio::test]
-    async fn answer_before_timeout_wins() {
+    async fn answer_wins() {
         let (tx, rx) = oneshot::channel::<ApprovalDecision>();
         tx.send(ApprovalDecision::Allow { remember: false })
             .unwrap();
-        let (outcome, decision, timed_out) =
-            await_decision(rx, Some(Duration::from_secs(30))).await;
+        let outcome = await_decision(rx).await;
         assert_eq!(outcome, ApprovalOutcome::AllowedOnce);
-        assert_eq!(decision, Some(ApprovalDecision::Allow { remember: false }));
-        assert!(!timed_out);
     }
 
     #[tokio::test]
     async fn dropped_channel_cancels() {
         let (tx, rx) = oneshot::channel::<ApprovalDecision>();
         drop(tx);
-        let (outcome, decision, timed_out) =
-            await_decision(rx, Some(Duration::from_secs(30))).await;
+        let outcome = await_decision(rx).await;
         assert_eq!(outcome, ApprovalOutcome::Cancelled);
-        assert!(decision.is_none());
-        assert!(!timed_out);
-    }
-
-    #[tokio::test]
-    async fn disabled_timeout_waits_for_the_answer() {
-        let (tx, rx) = oneshot::channel::<ApprovalDecision>();
-        let task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            let _ = tx.send(ApprovalDecision::Reject);
-        });
-        let (outcome, _, timed_out) = await_decision(rx, None).await;
-        task.await.unwrap();
-        assert_eq!(outcome, ApprovalOutcome::Rejected);
-        assert!(!timed_out);
-    }
-
-    #[test]
-    fn timeout_is_configurable() {
-        let bridge = empty_bridge();
-        bridge.set_timeout(None);
-        assert_eq!(*bridge.timeout.lock().unwrap(), None);
-        bridge.set_timeout(Some(Duration::from_secs(1)));
-        assert_eq!(
-            *bridge.timeout.lock().unwrap(),
-            Some(Duration::from_secs(1))
-        );
     }
 
     // ── WI-16: multi-UI first-wins arbitration ──
@@ -368,7 +386,7 @@ mod tests {
             .pending
             .lock()
             .unwrap()
-            .insert("ap-1".into(), Pending { tx });
+            .insert("ap-1".into(), pending_slot(tx, "ap-1", "s1"));
         assert!(bridge.respond("ap-1", ApprovalDecision::Allow { remember: true }));
         assert_eq!(
             rx.blocking_recv(),
@@ -382,6 +400,180 @@ mod tests {
             Some(ApprovalDecision::Allow { remember: true })
         );
         assert_eq!(bridge.resolution_of("unknown"), None);
+    }
+
+    // ── WI-250: preset switch supersedes a waiting ask ──
+
+    #[test]
+    fn cancel_session_pending_resolves_latest_and_is_idempotent() {
+        let bridge = empty_bridge();
+        let (tx, rx) = oneshot::channel::<ApprovalDecision>();
+        bridge.pending.lock().unwrap().insert("ap-1".into(), pending_slot(tx, "ap-1", "s1"));
+        bridge
+            .session_latest
+            .lock()
+            .unwrap()
+            .insert("s1".into(), "ap-1".into());
+        // The switch finds the session's pending ask and resolves it…
+        assert!(bridge.cancel_session_pending("s1"));
+        assert_eq!(rx.blocking_recv(), Ok(ApprovalDecision::Cancel));
+        assert_eq!(
+            bridge.resolution_of("ap-1"),
+            Some(ApprovalDecision::Cancel)
+        );
+        // …and a second switch (or a switch with nothing pending) is a no-op.
+        assert!(!bridge.cancel_session_pending("s1"));
+        assert!(!bridge.cancel_session_pending("other"));
+    }
+
+    // ── WI-256: pending projection for approval-card recovery ──
+
+    #[test]
+    fn pending_for_session_projects_filters_and_clears_on_decision() {
+        let bridge = empty_bridge();
+        let (tx1, _rx1) = oneshot::channel::<ApprovalDecision>();
+        let (tx2, _rx2) = oneshot::channel::<ApprovalDecision>();
+        let (tx3, _rx3) = oneshot::channel::<ApprovalDecision>();
+        {
+            let mut pending = bridge.pending.lock().unwrap();
+            let mut a = pending_slot(tx1, "ap-1", "s1");
+            a.info.asked_at = 2_000;
+            let mut b = pending_slot(tx2, "ap-2", "s1");
+            b.info.asked_at = 1_000; // older → sorts first
+            pending.insert("ap-1".into(), a);
+            pending.insert("ap-2".into(), b);
+            pending.insert("ap-3".into(), pending_slot(tx3, "ap-3", "s2"));
+        }
+        let s1 = bridge.pending_for_session("s1");
+        assert_eq!(s1.len(), 2);
+        assert_eq!(s1[0].request_id, "ap-2", "oldest first");
+        assert_eq!(s1[1].request_id, "ap-1");
+        assert_eq!(s1[0].tool_name, "bash");
+        assert_eq!(s1[0].call_id.as_deref(), Some("call-1"));
+        assert_eq!(s1[0].reason.as_deref(), Some("needs network"));
+        assert!(s1[0].arguments.is_some());
+        assert!(!s1[0].arguments_truncated);
+        // Session isolation + empty is a normal state.
+        assert_eq!(bridge.pending_for_session("s2").len(), 1);
+        assert!(bridge.pending_for_session("nobody").is_empty());
+        // A decision removes the slot from the projection (respond path).
+        assert!(bridge.respond("ap-2", ApprovalDecision::Reject));
+        let after = bridge.pending_for_session("s1");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].request_id, "ap-1");
+    }
+
+    #[tokio::test]
+    async fn claim_captures_card_metadata_from_the_request() {
+        // End-to-end through the waterfall: the claimed pending slot must
+        // carry the request's tool/call/reason/arguments for card recovery.
+        use cordis_rslite::BoxFuture;
+        use starriver_agent_loop::registry::InMemoryAgentRegistry;
+        use starriver_kernel::agent::{
+            Agent, AgentCancelCause, AgentOptions, AgentStatus, InboxTarget,
+        };
+        use starriver_kernel::llm::Message;
+        use starriver_kernel::session::{Session, SessionId};
+
+        struct StubAgent {
+            id: SessionId,
+            options: AgentOptions,
+            session: Session,
+            ctx: cordis_rslite::Context,
+        }
+        impl Agent for StubAgent {
+            fn id(&self) -> &SessionId { &self.id }
+            fn options(&self) -> &AgentOptions { &self.options }
+            fn session(&self) -> &Session { &self.session }
+            fn status(&self) -> AgentStatus { AgentStatus::Idle }
+            fn ctx(&self) -> &cordis_rslite::Context { &self.ctx }
+            fn followup(&self, _: Message) {}
+            fn steer(&self, _: Message) {}
+            fn inject(&self, _: Message) {}
+            fn send(&self, _: Message, _: InboxTarget, _: bool) {}
+            fn cancel(&self, _: AgentCancelCause, _: bool) -> bool { false }
+            fn when_idle(&self) -> BoxFuture<()> { Box::pin(async {}) }
+        }
+
+        let bus = EventBus::new();
+        let registry: Arc<dyn AgentRegistry> = Arc::new(InMemoryAgentRegistry::new());
+        let agent = {
+            let inner_bus = EventBus::new();
+            let ctx = cordis_rslite::Context::new().with_event_bus(&inner_bus);
+            let session = Session::new(SessionId("s1".into()), inner_bus);
+            Arc::new(StubAgent {
+                id: SessionId("s1".into()),
+                options: AgentOptions::default(),
+                session,
+                ctx,
+            })
+        };
+        let _ = registry.register(agent.clone()).unwrap();
+        let mut asked = vec![
+            ("id".into(), JsonValue::String("ar-1".into())),
+            ("callId".into(), JsonValue::String("call-7".into())),
+        ];
+        asked.push(("toolName".into(), JsonValue::String("bash".into())));
+        agent
+            .session()
+            .append("approval/asked", JsonValue::Object(asked))
+            .unwrap();
+
+        let bridge = ApprovalBridge::new(registry.clone());
+        let _handle = bridge.register(&bus);
+        let event = Arc::new(ApprovalRequestEvent {
+            req: starriver_kernel::approval::ApprovalRequest {
+                agent_id: "s1".into(),
+                tool_name: "bash".into(),
+                call_id: Some("call-7".into()),
+                reason: Some("writes outside workspace".into()),
+                signal: None,
+                arguments: Some(
+                    JsonValue::Object(vec![(
+                        "command".into(),
+                        JsonValue::String("rm -rf /tmp/x".into()),
+                    )])
+                    .to_value(),
+                ),
+            },
+            signal: None,
+        });
+        let pending_probe = bridge.pending_for_session("s1");
+        assert!(pending_probe.is_empty(), "nothing claimed before the request");
+        // Drive the waterfall concurrently so the claim lands while the
+        // request is still awaiting its decision.
+        let handle = tokio::spawn({
+            let bus = bus.clone();
+            async move {
+                bus.waterfall_scoped(&cordis_rslite::Context::new(), event, || {
+                    Box::pin(async { Ok(ApprovalOutcome::Unavailable) })
+                })
+                .await
+                .unwrap()
+            }
+        });
+        // Wait for the claim to appear.
+        let mut claimed = Vec::new();
+        for _ in 0..200 {
+            claimed = bridge.pending_for_session("s1");
+            if !claimed.is_empty() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(claimed.len(), 1, "the request must claim its audit pair");
+        assert_eq!(claimed[0].request_id, "ar-1");
+        assert_eq!(claimed[0].session_id, "s1");
+        assert_eq!(claimed[0].tool_name, "bash");
+        assert_eq!(claimed[0].call_id.as_deref(), Some("call-7"));
+        assert_eq!(claimed[0].reason.as_deref(), Some("writes outside workspace"));
+        let args = claimed[0].arguments.as_deref().unwrap();
+        assert!(args.contains("rm -rf /tmp/x"), "{args}");
+        assert!(!claimed[0].arguments_truncated);
+        assert!(claimed[0].asked_at > 0);
+        // Resolve and let the waterfall finish; the projection clears.
+        assert!(bridge.respond("ar-1", ApprovalDecision::Allow { remember: false }));
+        let outcome = handle.await.unwrap();
+        assert_eq!(outcome, ApprovalOutcome::AllowedOnce);
+        assert!(bridge.pending_for_session("s1").is_empty());
     }
 
     // ── BUG-24: the audit-pair claim must match the callId VALUE ──
@@ -423,7 +615,9 @@ mod tests {
             fn steer(&self, _message: Message) {}
             fn inject(&self, _message: Message) {}
             fn send(&self, _message: Message, _target: InboxTarget, _wakeup: bool) {}
-            fn cancel(&self, _cause: AgentCancelCause, _keep_inbox: bool) -> bool { false }
+            fn cancel(&self, _cause: AgentCancelCause, _keep_inbox: bool) -> bool {
+                false
+            }
             fn when_idle(&self) -> BoxFuture<()> {
                 Box::pin(async {})
             }
@@ -457,14 +651,14 @@ mod tests {
                     ctx,
                 })
             };
-            registry.register(agent.clone()).unwrap();
+            let _ = registry.register(agent.clone()).unwrap();
             // A different call's still-unmatched audit pair.
             agent
                 .session()
                 .append("approval/asked", asked("ar-9", Some("call-9")))
                 .unwrap();
 
-            let bridge = ApprovalBridge::with_timeout(registry.clone(), Some(Duration::from_millis(50)));
+            let bridge = ApprovalBridge::new(registry.clone());
             let _handle = bridge.register(&bus);
 
             let event = Arc::new(ApprovalRequestEvent {
@@ -494,12 +688,15 @@ mod tests {
                 bridge.session_latest_request("s1").is_none(),
                 "call-7's request must not claim call-9's pending slot"
             );
-            let timed_out = agent
+            let any_timed_out = agent
                 .session()
                 .events()
                 .iter()
                 .any(|e| e.event_type == "approval/timed-out");
-            assert!(!timed_out, "an unanswered request must not time out ar-9");
+            assert!(
+                !any_timed_out,
+                "approvals wait indefinitely — no timeout event may ever be appended"
+            );
         }
     }
 }

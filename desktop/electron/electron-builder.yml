@@ -33,6 +33,10 @@ win:
   target:
     - nsis
   icon: assets/icon.ico
+nsis:
+  # Starriver: 卸载前停掉后台 starriverd（Windows 锁定运行中 exe，不停则
+  # resources/starriverd.exe 删不掉）。customUnInstall 宏见该文件。
+  include: build/installer.nsh
 linux:
   target:
     - AppImage
@@ -50,6 +54,10 @@ files:
   # Single-instance lock helper, required by main.js line 1 — same BUG-95
   # class: missing from the asar = "Cannot find module './single-instance'".
   - single-instance.js
+  # Provider model probe (runtime:fetchProviderModels IPC), required by main.js
+  # line 43 — same BUG-95 class: missing from the asar = "Cannot find module
+  # './providerProbe'" crash on launch.
+  - providerProbe.js
   - protocol.schema.json
   - preload.js
   # Linux window icon: main.js sets BrowserWindow.icon to this file — without
@@ -57,6 +65,9 @@ files:
   # icons installed by the deb only cover the Applications menu entry).
   - assets/icon.png
   - renderer/**/*
+  # WI-260: shared plugin SDK served at starriver-plugin://__host__/bridge.js.
+  # main.ts resolves it from __dirname/plugin-sdk, so it must ship in the asar.
+  - plugin-sdk/**/*
 # The NAPI native module ships into resources/ on every platform
 # (macOS: Contents/Resources, win/linux: resources/ next to the binary), so
 # main.js can require(process.resourcesPath/starriver_desktop.node) uniformly.

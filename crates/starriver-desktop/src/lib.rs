@@ -84,22 +84,71 @@ impl_from_host!(SkillUsageRecord {
 impl_from_host!(CompactResult { before, after });
 impl From<starriver_host::types::PluginEntry> for napi_types::PluginEntry {
     fn from(v: starriver_host::types::PluginEntry) -> Self {
+        // WI-271: reuse the protocol's serializer so the ui JSON is byte-identical
+        // to plugins.list (single source — no field drift between Node and wire).
+        let wire = protocol_catalog::plugin_entry_json(&v);
+        let ui = wire
+            .get("ui")
+            .filter(|u| !u.is_null())
+            .map(|u| u.to_string());
         Self {
             name: v.name,
             description: v.description,
             version: v.version,
             skills: v.skills,
-            ui: v.ui.map(|ui| {
-                serde_json::json!({
-                    "entry": ui.entry,
-                    "tabs": ui.tabs.iter().map(|t| serde_json::json!({ "id": t.id, "title": t.title })).collect::<Vec<_>>(),
-                    "permissions": ui.permissions,
-                    "theme": ui.theme,
-                })
-                .to_string()
-            }),
+            ui,
             source_url: v.source_url,
+            resolved_sha: v.resolved_sha,
+            source_subdir: v.source_subdir,
             installed_at: v.installed_at,
+            signature_status: v.signature_status,
+            content_fingerprint: v.content_fingerprint,
+        }
+    }
+}
+impl From<starriver_host::plugin_market::MarketplacePluginListing> for napi_types::MarketplacePluginListing {
+    fn from(v: starriver_host::plugin_market::MarketplacePluginListing) -> Self {
+        Self {
+            name: v.name,
+            description: v.description,
+            source: v.source,
+            version: v.version,
+            sha: v.sha,
+            source_kind: v.source_kind.to_string(),
+            installed: v.installed,
+            installed_sha: v.installed_sha,
+            update_available: v.update_available,
+        }
+    }
+}
+impl From<starriver_host::plugin_market::MarketplaceListing> for napi_types::MarketplaceListing {
+    fn from(v: starriver_host::plugin_market::MarketplaceListing) -> Self {
+        Self {
+            name: v.name,
+            source_url: v.source_url,
+            resolved_sha: v.resolved_sha,
+            added_at: v.added_at,
+            last_refresh_at: v.last_refresh_at,
+            description: v.description,
+            missing: v.missing,
+            plugin_count: v.plugin_count as u32,
+            plugins: v.plugins.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+impl From<starriver_host::plugin_trust::TrustedKey> for napi_types::TrustedKey {
+    fn from(v: starriver_host::plugin_trust::TrustedKey) -> Self {
+        Self { public_key: v.public_key, label: v.label, added_at: v.added_at }
+    }
+}
+impl From<starriver_host::host_store::WidgetStateKeyInfo> for napi_types::WidgetStateKeyInfo {
+    fn from(v: starriver_host::host_store::WidgetStateKeyInfo) -> Self {
+        Self {
+            key: v.key,
+            surface: v.surface,
+            session_id: v.session_id,
+            bytes: v.bytes as u32,
+            updated_at: v.updated_at as f64,
         }
     }
 }
@@ -122,7 +171,7 @@ impl_from_host!(ModelProvider {
     api_format,
     reasoning_effort,
 });
-impl_from_host!(ModelVariant { id, name });
+impl_from_host!(ModelVariant { id, name, supports_vision });
 impl_from_host!(BoundModelInfo { id, name, enabled });
 impl_from_host!(WorktreeStatus {
     is_repo,
@@ -136,6 +185,7 @@ impl_from_host!(WorkspaceInfo {
     path,
     title,
     created_at,
+    pinned_at,
     session_ids
 });
 impl_from_host!(SessionInfo {
@@ -287,7 +337,6 @@ impl From<host_types::ModelEntry> for napi_types::ModelEntry {
             reasoning_effort: v.reasoning_effort,
             model_label: v.model_label,
             supports_vision: v.supports_vision,
-            vision_supported: v.vision_supported,
         }
     }
 }
@@ -380,6 +429,9 @@ pub struct AgentRuntime {
     host: std::sync::Arc<starriver_host::HostRuntime>,
     protocol: starriver_protocol::MethodRegistry<starriver_host::HostRuntime>,
     http_server: std::sync::Mutex<Option<http_server::HttpServer>>,
+    /// LAN chat service (discovery + peer messaging); lifecycle-tied to the
+    /// HTTP server so both start/stop together.
+    lan_chat: std::sync::Mutex<Option<std::sync::Arc<starriver_protocol_server::lan_chat::ChatService>>>,
     script_runtime: Arc<RwLock<Option<Arc<ScriptRuntime>>>>,
     /// host's tokio handle: execute's per-run receiver relay task is spawned here.
     runtime_handle: tokio::runtime::Handle,
@@ -405,6 +457,7 @@ impl AgentRuntime {
             host,
             protocol: protocol_catalog::build(),
             http_server: std::sync::Mutex::new(None),
+            lan_chat: std::sync::Mutex::new(None),
             script_runtime,
             runtime_handle,
         })
@@ -413,10 +466,18 @@ impl AgentRuntime {
     /// Generic protocol entry (FPM P1): `requestJson` is the full request
     /// envelope; streaming-method events are delivered via an optional
     /// callback (each event is an `EventEnvelope` JSON).
+    ///
+    /// BUG-158: this used to run `protocol.dispatch` inline on the Electron
+    /// main thread — one long agent execute / session read / compact froze
+    /// the whole window (GNOME "not responding"). The dispatch now runs on
+    /// the host runtime's blocking pool and the response resolves on the
+    /// returned Promise; `ipcMain.handle('runtime:invoke')` awaits it
+    /// natively. Event delivery (js ThreadsafeFunction + embedded HTTP SSE
+    /// tee) is unchanged.
     #[napi(
         ts_args_type = "requestJson: string, callback?: (err: null | Error, event: any) => void"
     )]
-    pub fn invoke(
+    pub async fn invoke(
         &self,
         request_json: String,
         callback: Option<ThreadsafeFunction<serde_json::Value>>,
@@ -465,10 +526,23 @@ impl AgentRuntime {
             (only_js, None) => only_js,
             (None, only_http) => only_http,
         };
-        let response = self
-            .protocol
-            .dispatch(self.host.as_ref(), &request, None, emit)
-            .unwrap_or_else(|error| Response::err(&request, error));
+        // BUG-158: dispatch is a synchronous, potentially minutes-long call.
+        // It must not run on the Node main thread — hand it to the host
+        // runtime's blocking pool (a plain thread context, where host's
+        // block_on-based internals are legal) and await the result from the
+        // napi runtime. Concurrency now matches daemon mode (the HTTP server
+        // dispatches per request onto the same registry).
+        let host = self.host.clone();
+        let protocol = self.protocol.clone();
+        let runtime = self.runtime_handle.clone();
+        let response = runtime
+            .spawn_blocking(move || {
+                protocol
+                    .dispatch(host.as_ref(), &request, None, emit)
+                    .unwrap_or_else(|error| Response::err(&request, error))
+            })
+            .await
+            .map_err(|e| Error::from_reason(format!("protocol dispatch task failed: {e}")))?;
         serde_json::to_string(&response)
             .map_err(|e| Error::from_reason(format!("encode protocol response: {e}")))
     }
@@ -479,9 +553,9 @@ impl AgentRuntime {
     /// request still requires the bearer token). Browsers and third-party
     /// frontends connect to the same protocol via `HttpSseTransport`.
     ///
-    /// 配对跨重启：`{port, token}` 持久化在 `~/.starriver/http_server.json`
-    /// 并在下次启动复用——否则每次重启桌面都随机换端口+Token，手机配对全部
-    /// 失效、必须重新扫码。端口被占时回退随机端口并更新持久化状态。
+    /// Pairing across restarts: `{port, token}` is persisted in `~/.starriver/http_server.json`
+    /// and reused on the next launch — otherwise every desktop restart randomly changes port+token, invalidating
+    /// all phone pairings and forcing a re-scan. If the port is taken, fall back to a random port and update the persisted state.
     #[napi]
     pub fn start_http_server(&self) -> Result<String> {
         let dispatch = protocol_catalog::dispatcher(self.protocol.clone(), self.host.clone());
@@ -517,7 +591,7 @@ impl AgentRuntime {
         ));
         let server = match spawned {
             Ok(server) => server,
-            // 持久化端口被占（异常残留/并发占用）→ 回退随机端口+新 Token。
+            // Persisted port is taken (stale leftover / concurrent use) → fall back to a random port + new token.
             Err(_) if saved.is_some() => runtime
                 .block_on(http_server::spawn_with(
                     dispatch,
@@ -538,7 +612,30 @@ impl AgentRuntime {
         })) {
             let _ = std::fs::write(&state_path, state);
         }
+        let emit_handle = server.emit_handle();
         *self.http_server.lock().unwrap() = Some(server);
+
+        // LAN chat rides the protocol server lifecycle: discovery beacon +
+        // peer message endpoint, emitting into the same event bus (paired
+        // phone / SSE clients see lanMessage too). Opt-out via
+        // STARRIVER_LAN_CHAT=0; a failed start never breaks the protocol
+        // server (chat surface degrades to `lan.state {enabled:false}`).
+        if !starriver_protocol_server::lan_chat::disabled_by_env() {
+            match runtime.block_on(starriver_protocol_server::lan_chat::ChatService::start(
+                starriver_protocol_server::lan_chat::ChatOptions {
+                    emit: Some(emit_handle),
+                    ..Default::default()
+                },
+                runtime.clone(),
+            )) {
+                Ok(service) => {
+                    *self.lan_chat.lock().unwrap() = Some(service);
+                }
+                Err(error) => {
+                    tracing::warn!("lan chat start failed (chat disabled): {error}");
+                }
+            }
+        }
         Ok(info)
     }
 
@@ -546,6 +643,9 @@ impl AgentRuntime {
     pub fn stop_http_server(&self) -> Result<()> {
         if let Some(server) = self.http_server.lock().unwrap().take() {
             server.shutdown();
+        }
+        if let Some(chat) = self.lan_chat.lock().unwrap().take() {
+            chat.stop();
         }
         Ok(())
     }
@@ -561,7 +661,7 @@ impl AgentRuntime {
     /// Execute a task and relay per-run events to Electron via ThreadsafeFunction.
     /// Signature is identical to before the extraction: `(task, sessionId, callback)`.
     #[napi(
-        ts_args_type = "task: string, sessionId: string | undefined | null, callback: (err: null | Error, event: any) => void, executionMode?: string | undefined | null, agent?: string | undefined | null, isolation?: boolean | undefined | null, agentPreset?: string | undefined | null, permissionPreset?: string | undefined | null"
+        ts_args_type = "task: string, sessionId: string | undefined | null, callback: (err: null | Error, event: any) => void, executionMode?: string | undefined | null, agent?: string | undefined | null, isolation?: boolean | undefined | null, agentPreset?: string | undefined | null, permissionPreset?: string | undefined | null, clientRequestId?: string | undefined | null"
     )]
     pub fn execute(
         &self,
@@ -573,6 +673,7 @@ impl AgentRuntime {
         isolation: Option<bool>,
         agent_preset: Option<String>,
         permission_preset: Option<String>,
+        client_request_id: Option<String>,
     ) -> Result<()> {
         let mut rx = self
             .host
@@ -584,6 +685,11 @@ impl AgentRuntime {
                 isolation,
                 agent_preset,
                 permission_preset,
+                client_request_id,
+                // P1: the dedicated NAPI execute path carries no plugin
+                // origin — plugin frames go through the generic protocol
+                // dispatch, where the api-macro parses `origin` from params.
+                None,
             )
             .map_err(|e| Error::from_reason(format!("{e}")))?;
         // Embedded-mode bridge: NAPI execute runs in-process, its events reach
@@ -878,6 +984,119 @@ impl AgentRuntime {
             .uninstall_plugin(name)
             .map(|v| v.into_iter().map(Into::into).collect())
             .map_err(to_napi_err)
+    }
+
+    /// WI-261: update an installed plugin; `dry_run` previews the change
+    /// summary without applying. Applying re-locks the SHA, keeps widget state.
+    #[napi]
+    pub fn update_plugin(&self, name: String, dry_run: bool) -> Result<napi_types::PluginUpdateOutcome> {
+        let out = self.host.update_plugin(name, dry_run).map_err(to_napi_err)?;
+        Ok(napi_types::PluginUpdateOutcome {
+            plugin: out.plugin.into(),
+            old_sha: out.old_sha,
+            new_sha: out.new_sha,
+            changes: out
+                .changes
+                .into_iter()
+                .map(|c| napi_types::PluginFileChange { path: c.path, kind: c.kind })
+                .collect(),
+        })
+    }
+
+    // ── WI-271: plugin surface mirror (delegates the same admin impls) ──
+
+    /// WI-272/271: install the `subdir` of a source (None = whole source).
+    #[napi]
+    pub fn install_plugin_from(&self, source_url: String, subdir: Option<String>) -> Result<napi_types::PluginEntry> {
+        self.host.install_plugin_from(source_url, subdir).map(Into::into).map_err(to_napi_err)
+    }
+
+    /// WI-268/271: install preview (dry-run) — resolve + assess signature, no write.
+    #[napi]
+    pub fn install_plugin_preview(&self, source_url: String) -> Result<napi_types::PluginEntry> {
+        self.host.install_plugin_preview(source_url).map(Into::into).map_err(to_napi_err)
+    }
+
+    /// WI-264/271: add (or re-add) a marketplace by git URL.
+    #[napi]
+    pub fn marketplace_add(&self, url: String) -> Result<napi_types::MarketplaceListing> {
+        self.host.marketplace_add(url).map(Into::into).map_err(to_napi_err)
+    }
+
+    /// WI-269/271: refresh a marketplace index from HEAD (fail-soft offline).
+    #[napi]
+    pub fn marketplace_refresh(&self, name: String) -> Result<napi_types::MarketplaceListing> {
+        self.host.marketplace_refresh(name).map(Into::into).map_err(to_napi_err)
+    }
+
+    /// WI-264/271: list added marketplaces (offline cache read).
+    #[napi]
+    pub fn marketplace_list(&self) -> Result<Vec<napi_types::MarketplaceListing>> {
+        self.host.marketplace_list().map(|v| v.into_iter().map(Into::into).collect()).map_err(to_napi_err)
+    }
+
+    /// WI-264/271: remove a marketplace; returns the remaining listings.
+    #[napi]
+    pub fn marketplace_remove(&self, name: String) -> Result<Vec<napi_types::MarketplaceListing>> {
+        self.host.marketplace_remove(name).map(|v| v.into_iter().map(Into::into).collect()).map_err(to_napi_err)
+    }
+
+    /// WI-264/271: one-click install a marketplace plugin (SHA-locked).
+    #[napi]
+    pub fn marketplace_install(&self, marketplace: String, plugin: String) -> Result<napi_types::PluginEntry> {
+        self.host.marketplace_install(marketplace, plugin).map(Into::into).map_err(to_napi_err)
+    }
+
+    /// WI-258/271: upsert one widget-state value; returns the stored byte size.
+    #[napi]
+    pub fn widget_state_set(&self, plugin: String, surface: String, session_id: String, key: String, value: serde_json::Value) -> Result<u32> {
+        self.host.widget_state_set(plugin, surface, session_id, key, value)
+            .map(|b| b as u32)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// WI-258/271: read one widget-state value as `{value, updatedAt}` (nulls when absent).
+    #[napi]
+    pub fn widget_state_get(&self, plugin: String, surface: String, session_id: String, key: String) -> Result<serde_json::Value> {
+        let row = self.host.widget_state_get(plugin, surface, session_id, key)
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(match row {
+            Some((value, updated_at)) => serde_json::json!({ "value": value, "updatedAt": updated_at }),
+            None => serde_json::json!({ "value": null, "updatedAt": null }),
+        })
+    }
+
+    /// WI-258/271: delete one widget-state value (idempotent); returns whether a row existed.
+    #[napi]
+    pub fn widget_state_delete(&self, plugin: String, surface: String, session_id: String, key: String) -> Result<bool> {
+        self.host.widget_state_delete(plugin, surface, session_id, key)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// WI-258/271: list widget-state key metadata (no value payloads).
+    #[napi]
+    pub fn widget_state_list(&self, plugin: String, surface: Option<String>, session_id: Option<String>) -> Result<Vec<napi_types::WidgetStateKeyInfo>> {
+        self.host.widget_state_list(plugin, surface, session_id)
+            .map(|v| v.into_iter().map(Into::into).collect())
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// WI-268/271: list trusted plugin signing keys.
+    #[napi]
+    pub fn plugin_trust_list(&self) -> Vec<napi_types::TrustedKey> {
+        self.host.plugin_trust_list().into_iter().map(Into::into).collect()
+    }
+
+    /// WI-268/271: import a trusted signing key (validated; idempotent).
+    #[napi]
+    pub fn plugin_trust_add(&self, public_key: String, label: Option<String>) -> Result<Vec<napi_types::TrustedKey>> {
+        self.host.plugin_trust_add(public_key, label).map(|v| v.into_iter().map(Into::into).collect()).map_err(to_napi_err)
+    }
+
+    /// WI-268/271: remove a trusted signing key.
+    #[napi]
+    pub fn plugin_trust_remove(&self, public_key: String) -> Result<Vec<napi_types::TrustedKey>> {
+        self.host.plugin_trust_remove(public_key).map(|v| v.into_iter().map(Into::into).collect()).map_err(to_napi_err)
     }
 
     // ── Market / Source ──
@@ -1384,6 +1603,13 @@ impl AgentRuntime {
     }
 
     #[napi]
+    pub fn pin_workspace(&self, workspace_id: String, pinned: bool) -> Result<()> {
+        self.host
+            .set_workspace_pinned(workspace_id, pinned)
+            .map_err(to_napi_err)
+    }
+
+    #[napi]
     pub fn delete_workspace(&self, workspace_id: String) -> Result<()> {
         self.host
             .delete_workspace(workspace_id)
@@ -1524,10 +1750,12 @@ mod tests {
                 host_types::ModelVariant {
                     id: "v1".into(),
                     name: "flash".into(),
+                    supports_vision: None,
                 },
                 host_types::ModelVariant {
                     id: "v2".into(),
                     name: "pro".into(),
+                    supports_vision: Some(false),
                 },
             ],
             default_model: "flash".into(),
@@ -1539,15 +1767,14 @@ mod tests {
             reasoning_effort: Some("high".into()),
             model_label: Some("DS".into()),
             supports_vision: Some(true),
-            vision_supported: true,
         };
         let n: napi_types::ModelEntry = entry.into();
         assert_eq!(n.models.len(), 2);
         assert_eq!(n.models[1].name, "pro");
+        assert_eq!(n.models[1].supports_vision, Some(false));
         assert_eq!(n.max_tokens, Some(8192));
         assert_eq!(n.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(n.model_label.as_deref(), Some("DS"));
-        assert!(n.vision_supported);
 
         let binding = host_types::AgentModelBinding {
             agent_name: "Coding Agent".into(),
@@ -1580,10 +1807,12 @@ mod tests {
             path: "/tmp/a".into(),
             title: "alpha".into(),
             created_at: "t".into(),
+            pinned_at: Some(123),
             session_ids: vec!["s1".into(), "s2".into()],
         };
         let n: napi_types::WorkspaceInfo = ws.into();
         assert_eq!(n.session_ids, vec!["s1".to_string(), "s2".to_string()]);
+        assert_eq!(n.pinned_at, Some(123));
 
         let sess = host_types::SessionInfo {
             id: "s1".into(),
@@ -1790,6 +2019,51 @@ mod tests {
         rt.runtime_handle.block_on(rt.shutdown()).expect("shutdown");
     }
 
+    /// BUG-158 regression: the protocol entry must dispatch through the host
+    /// runtime's blocking pool and resolve via the async bridge instead of
+    /// running inline on the caller's thread (which was the Electron main
+    /// thread — long executes froze the window). js-free: callback = None.
+    #[test]
+    fn napi_facade_invoke_dispatches_via_async_bridge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = format!(
+            "version: 1\nmode: offline\ninference: {{ engines: [] }}\nagent: {{}}\nserver: {{ http: {{ enabled: false, bind: \"127.0.0.1:0\" }} }}\nsession: {{ db_path: \"{}\" }}\n",
+            dir.path()
+                .join("t.db")
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        );
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, config).expect("write config");
+        let rt = AgentRuntime::new(Some(cfg_path.to_string_lossy().into_owned())).expect("new");
+
+        let request = serde_json::json!({
+            "v": 1,
+            "id": "bug158-1",
+            "method": "protocol.info",
+            "params": {}
+        })
+        .to_string();
+        let response = rt
+            .runtime_handle
+            .block_on(rt.invoke(request, None))
+            .expect("invoke protocol.info");
+        let parsed: serde_json::Value = serde_json::from_str(&response).expect("response is json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["id"], "bug158-1");
+        assert_eq!(parsed["result"]["protocolVersion"], 1);
+
+        // Bad envelope → Err through the same bridge (the renderer gets a
+        // rejected promise, never a main-thread stall).
+        assert!(rt
+            .runtime_handle
+            .block_on(rt.invoke("not-json".into(), None))
+            .is_err());
+
+        rt.runtime_handle.block_on(rt.shutdown()).expect("shutdown");
+    }
+
     /// NAPI facade end-to-end backtrack passthrough: seed 3 user/assistant turns on the plugin log →
     /// get_session_timeline lists them with seq ids → fork_session copies the pre-cutoff history into a
     /// child whose lineage is recorded. No model network needed.
@@ -1801,7 +2075,7 @@ mod tests {
 
         fn msg_json(role: MessageRole, mid: &str, text: &str) -> JsonValue {
             let source = match role {
-                MessageRole::User => MessageSource::User,
+                MessageRole::User => MessageSource::user(),
                 _ => MessageSource::Model {
                     provider: "p".into(),
                     model: "m".into(),
@@ -1894,5 +2168,163 @@ mod tests {
         assert_eq!(rt.get_session_timeline("s1".into()).len(), 6);
 
         rt.runtime_handle.block_on(rt.shutdown()).expect("shutdown");
+    }
+
+    /// WI-271: the napi PluginEntry ui JSON is single-source with the protocol
+    /// (byte-identical to plugin_entry_json), and the new top-level fields mirror
+    /// types.rs. Marketplace/trust/widget-state structs convert field-for-field.
+    #[test]
+    fn napi_plugin_surface_conversions_mirror_host() {
+        let entry = host_types::PluginEntry {
+            name: "mirror".into(),
+            description: "d".into(),
+            version: "0.1.0".into(),
+            skills: vec!["s".into()],
+            ui: Some(host_types::PluginUiEntry {
+                entry: "index.html".into(),
+                tabs: vec![host_types::PluginUiTab { id: "t".into(), title: "T".into(), titles: Default::default() }],
+                permissions: vec!["widgets".into()],
+                theme: None,
+                icon: None,
+                background: true,
+                max_permission_preset: Some("standard".into()),
+                net: None,
+                local_engine: Some(host_types::LocalEngineEntry { port: 8765, health_path: None, start_command: None }),
+                signature: None,
+            }),
+            source_url: "file:///repo".into(),
+            resolved_sha: Some("abc".into()),
+            source_subdir: Some("pkg".into()),
+            installed_at: "1".into(),
+            signature_status: Some("unsigned".into()),
+            content_fingerprint: None,
+        };
+        let wire = protocol_catalog::plugin_entry_json(&entry);
+        let n: napi_types::PluginEntry = entry.clone().into();
+        assert_eq!(n.ui.unwrap(), wire["ui"].to_string(), "ui JSON is single-source with the protocol");
+        assert_eq!(n.source_subdir.as_deref(), Some("pkg"));
+        assert_eq!(n.signature_status.as_deref(), Some("unsigned"));
+        assert_eq!(n.resolved_sha.as_deref(), Some("abc"));
+        assert!(n.content_fingerprint.is_none());
+        // Absent ui ⇒ None (never the string "null").
+        let mut bare = entry;
+        bare.ui = None;
+        let nb: napi_types::PluginEntry = bare.into();
+        assert!(nb.ui.is_none());
+
+        let mp = starriver_host::plugin_market::MarketplacePluginListing {
+            name: "p".into(), description: "d".into(), source: "./p".into(), version: "0.1".into(),
+            sha: None, source_kind: "subdir", installed: true, installed_sha: Some("x".into()), update_available: true,
+        };
+        let ml = starriver_host::plugin_market::MarketplaceListing {
+            name: "m".into(), source_url: "u".into(), resolved_sha: "sha".into(), added_at: "1".into(),
+            last_refresh_at: "2".into(), description: "d".into(), missing: false, plugin_count: 1, plugins: vec![mp],
+        };
+        let nml: napi_types::MarketplaceListing = ml.into();
+        assert_eq!(nml.plugin_count, 1);
+        assert_eq!(nml.last_refresh_at, "2");
+        assert_eq!(nml.plugins[0].source_kind, "subdir");
+        assert!(nml.plugins[0].update_available);
+
+        let tk = starriver_host::plugin_trust::TrustedKey { public_key: "k".into(), label: Some("L".into()), added_at: "1".into() };
+        let ntk: napi_types::TrustedKey = tk.into();
+        assert_eq!(ntk.public_key, "k");
+        assert_eq!(ntk.label.as_deref(), Some("L"));
+
+        let ki = starriver_host::host_store::WidgetStateKeyInfo { key: "k".into(), surface: "s".into(), session_id: "sess".into(), bytes: 12, updated_at: 1_700_000_000_000 };
+        let nki: napi_types::WidgetStateKeyInfo = ki.into();
+        assert_eq!(nki.bytes, 12);
+        assert_eq!(nki.updated_at, 1_700_000_000_000.0);
+        assert_eq!(nki.session_id, "sess");
+    }
+
+    /// WI-271: every new napi method delegates the real admin impl end-to-end
+    /// (offline host): subdir install + preview, widget-state roundtrip, trust
+    /// add/list/remove, and (git available) marketplace add/list/install/remove.
+    #[test]
+    fn napi_plugin_surface_passthrough() {
+        // Fresh HOME (leaked: the host's global log appender lives under it).
+        let home = tempfile::tempdir().expect("temp home");
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("STARRIVER_DISABLE_KEYCHAIN", "1");
+        std::mem::forget(home);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = format!(
+            "version: 1\nmode: offline\ninference: {{ engines: [] }}\nagent: {{}}\nserver: {{ http: {{ enabled: false, bind: \"127.0.0.1:0\" }} }}\nsession: {{ db_path: \"{}\" }}\n",
+            dir.path().join("t.db").display().to_string().replace('\\', "/")
+        );
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, config).expect("write config");
+        let rt = AgentRuntime::new(Some(cfg_path.to_string_lossy().into_owned())).expect("new");
+
+        // ── install_plugin_from / install_plugin_preview ──
+        let repo = tempfile::tempdir().expect("repo");
+        std::fs::create_dir_all(repo.path().join("pkg")).unwrap();
+        std::fs::write(repo.path().join("pkg").join("SKILL.md"), "---\nname: subskill\n---\nbody\n").unwrap();
+        let source = repo.path().display().to_string();
+        let pv = rt.install_plugin_preview(repo.path().join("pkg").display().to_string()).expect("preview");
+        assert!(pv.source_subdir.is_none(), "whole-source preview");
+        assert!(rt.list_plugins().is_empty(), "preview must not install");
+        let e = rt.install_plugin_from(source.clone(), Some("pkg".into())).expect("install_from");
+        assert_eq!(e.source_subdir.as_deref(), Some("pkg"));
+        assert!(e.content_fingerprint.is_some(), "local source fingerprint");
+        assert_eq!(rt.list_plugins().len(), 1);
+        assert!(rt.install_plugin_from(source, Some("../evil".into())).is_err(), "traversal rejected");
+
+        // ── widget_state set/get/list/delete ──
+        let bytes = rt.widget_state_set("demo".into(), "panel".into(), "sess".into(), "k".into(), serde_json::json!({ "n": 1 })).expect("set");
+        assert!(bytes > 0);
+        let got = rt.widget_state_get("demo".into(), "panel".into(), "sess".into(), "k".into()).expect("get");
+        assert_eq!(got["value"]["n"], serde_json::json!(1));
+        assert!(got["updatedAt"].is_number());
+        let keys = rt.widget_state_list("demo".into(), None, None).expect("list");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key, "k");
+        assert!(rt.widget_state_delete("demo".into(), "panel".into(), "sess".into(), "k".into()).expect("delete"));
+        let absent = rt.widget_state_get("demo".into(), "panel".into(), "sess".into(), "k".into()).expect("get absent");
+        assert!(absent["value"].is_null());
+        assert!(absent["updatedAt"].is_null());
+
+        // ── plugin_trust add/list/remove ──
+        use base64::Engine;
+        use ed25519_dalek::SigningKey;
+        let k = base64::engine::general_purpose::STANDARD.encode(SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes());
+        assert!(rt.plugin_trust_list().is_empty());
+        let added = rt.plugin_trust_add(k.clone(), Some("L".into())).expect("trust add");
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].label.as_deref(), Some("L"));
+        assert_eq!(rt.plugin_trust_list().len(), 1);
+        let removed = rt.plugin_trust_remove(k).expect("trust remove");
+        assert!(removed.is_empty());
+
+        // ── marketplace add/list/install/remove (git fixture, no network) ──
+        if std::process::Command::new("git").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+            let mrepo = tempfile::tempdir().expect("marketplace repo");
+            std::fs::write(mrepo.path().join("marketplace.json"),
+                r#"{"name":"starplugins","description":"d","plugins":[{"name":"starpaper","description":"P","source":"./starpaper","version":"0.1.0"}]}"#).unwrap();
+            std::fs::create_dir_all(mrepo.path().join("starpaper").join("skill")).unwrap();
+            std::fs::write(mrepo.path().join("starpaper").join("skill").join("SKILL.md"), "---\nname: skill\n---\nv1\n").unwrap();
+            let run = |args: &[&str]| {
+                assert!(std::process::Command::new("git").args(args).current_dir(mrepo.path()).status().unwrap().success(), "git {args:?}");
+            };
+            run(&["init", "-q"]);
+            run(&["add", "."]);
+            run(&["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init"]);
+            let url = format!("file://{}", mrepo.path().display());
+            let listing = rt.marketplace_add(url).expect("marketplace add");
+            assert_eq!(listing.name, "starplugins");
+            assert_eq!(listing.plugin_count, 1);
+            assert_eq!(rt.marketplace_list().expect("marketplace list").len(), 1);
+            let installed = rt.marketplace_install("starplugins".into(), "starpaper".into()).expect("marketplace install");
+            assert!(installed.resolved_sha.is_some(), "marketplace install SHA-locked");
+            let remaining = rt.marketplace_remove("starplugins".into()).expect("marketplace remove");
+            assert!(remaining.is_empty());
+        }
+
+        rt.runtime_handle.block_on(rt.shutdown()).expect("shutdown");
+        // Leave a CLEAN HOME for subsequent tests (this test installed plugins).
+        let clean = tempfile::tempdir().expect("clean home");
+        std::env::set_var("HOME", clean.path());
+        std::mem::forget(clean);
     }
 }

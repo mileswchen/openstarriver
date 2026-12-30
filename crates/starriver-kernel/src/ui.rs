@@ -36,6 +36,23 @@ pub enum UiEvent {
         #[serde(rename = "session_id")]
         session_id: String,
     },
+    /// A user prompt durably committed into the session ledger
+    /// (`user/message` with a client correlation id — WI-216). The
+    /// submitting surface retires its optimistic echo on receipt: the
+    /// carried `seq` is the ledger seq the history/archive projections use,
+    /// so stamping it onto the echo lets the archive/tail merge dedupe by
+    /// seq. `rpc_id` is the `clientRequestId` the submitter sent with
+    /// `session.execute`; host-generated turns (scheduled runs, plugins)
+    /// carry no correlation id and emit nothing.
+    UserMessageCommitted {
+        #[serde(default = "UiEvent::version")]
+        version: u32,
+        session_id: String,
+        rpc_id: String,
+        message_id: String,
+        /// Ledger seq of the committed `user/message` event.
+        seq: u64,
+    },
     AssistantText {
         #[serde(default = "UiEvent::version")]
         version: u32,
@@ -229,11 +246,11 @@ pub enum UiEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_budget: Option<u64>,
     },
-    /// 逐字节实时一致（开放回合快照流）：开放回合的 trace 投影切片。
-    /// `entries` 与 `session.trace` 条目同构（同一投影函数的输出）——客户端
-    /// 以替换语义重渲染该回合（turnIndex 0-based，== 本地回合数表示全新回合），
-    /// 实时视图与落定视图由构造保证一致。epoch 在 compaction/fork/回滚时递增，
-    /// 不一致即触发客户端全量重拉。
+    /// Byte-for-byte live consistency (open-turn snapshot stream): the trace-projection slice of the open turn.
+    /// `entries` is isomorphic to `session.trace` entries (output of the same projection function) — the client
+    /// re-renders that turn with replace semantics (turnIndex 0-based, == local turn count means a brand-new turn);
+    /// the live view and the settled view are consistent by construction. epoch bumps on compaction/fork/rollback,
+    /// and a mismatch triggers a client full re-pull.
     TraceSnapshot {
         #[serde(default = "UiEvent::version")]
         version: u32,

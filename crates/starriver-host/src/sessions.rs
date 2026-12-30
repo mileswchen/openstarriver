@@ -1,8 +1,7 @@
 use crate::{
-    helpers::{format_time, tool_call_label, truncate_title},
+    helpers::{format_time, tool_call_arg, tool_call_label, truncate_title},
     types, HostRuntime,
 };
-use starriver_kernel::ui::UiEvent;
 use starriver_api_macro::api_method;
 use starriver_kernel::agent::AgentRegistry;
 use starriver_kernel::json::JsonValue;
@@ -10,7 +9,9 @@ use starriver_kernel::llm::{
     ContentBlock, ContextForm, Message as KernelMessage, MessageRole, MessageSource,
 };
 use starriver_kernel::session::{AppendOptions, SessionEvent, SessionHeader, SessionId};
+use starriver_kernel::ui::UiEvent;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The model-visible surface of a durable log as `(seq, message)` pairs,
 /// derived exactly like the kernel's `derive_messages`: only events carrying
@@ -162,6 +163,147 @@ fn llm_message_to_session(msg: starriver_kernel::llm::Message) -> starriver_kern
     }
 }
 
+/// Instrumentation inputs shared by the folded projection
+/// (`load_projection_parts`) and the raw archive projection
+/// (`load_archive_parts`): step/start times per (turn, step), first chunk
+/// time per assistant/message (via its cited chunk seqs), and the active
+/// request route (request/header carries provider/model; its key includes
+/// the system string so any change re-logs it).
+pub(crate) struct LedgerAux {
+    step_starts: HashMap<(u32, u32), u64>,
+    route_by_seq: std::collections::BTreeMap<u64, (String, String)>,
+    event_time: HashMap<u64, u64>,
+}
+
+impl LedgerAux {
+    pub(crate) fn new(events: &[starriver_kernel::session::SessionEvent]) -> Self {
+        let mut step_starts: HashMap<(u32, u32), u64> = HashMap::new();
+        let mut route_by_seq: std::collections::BTreeMap<u64, (String, String)> =
+            Default::default();
+        let event_time: HashMap<u64, u64> = events.iter().map(|e| (e.seq, e.time)).collect();
+        for event in events.iter() {
+            match event.event_type.as_str() {
+                "step/start" => {
+                    if let (Some(t), Some(st)) = (
+                        event.data.get("turn").and_then(JsonValue::as_u64),
+                        event.data.get("step").and_then(JsonValue::as_u64),
+                    ) {
+                        step_starts
+                            .entry((t as u32, st as u32))
+                            .or_insert(event.time);
+                    }
+                }
+                "assistant/message" => {
+                    // First-chunk timing is derived per entry in aux_meta.
+                }
+                "request/header" => {
+                    let config = event.data.get("config");
+                    if let (Some(provider), Some(model)) = (
+                        config
+                            .and_then(|c| c.get("provider"))
+                            .and_then(JsonValue::as_str),
+                        config
+                            .and_then(|c| c.get("model"))
+                            .and_then(JsonValue::as_str),
+                    ) {
+                        route_by_seq.insert(event.seq, (provider.to_string(), model.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            step_starts,
+            route_by_seq,
+            event_time,
+        }
+    }
+
+    fn meta(
+        &self,
+        seq: u64,
+        event_type: &str,
+        data: &JsonValue,
+        source_seqs: &[u64],
+    ) -> Option<SurfaceMeta> {
+        let mut meta = SurfaceMeta::default();
+        if matches!(event_type, "assistant/message" | "tool/result") {
+            meta.turn = data
+                .get("turn")
+                .and_then(JsonValue::as_u64)
+                .map(|v| v as u32);
+            meta.step = data
+                .get("step")
+                .and_then(JsonValue::as_u64)
+                .map(|v| v as u32);
+        }
+        if event_type == "assistant/message" {
+            if let (Some(turn), Some(step)) = (meta.turn, meta.step) {
+                meta.step_start_ms = self.step_starts.get(&(turn, step)).copied();
+            }
+            meta.first_chunk_ms = source_seqs
+                .iter()
+                .filter_map(|sq| self.event_time.get(sq))
+                .min()
+                .copied();
+            let route_here = self
+                .route_by_seq
+                .range(..=seq)
+                .next_back()
+                .map(|(_, v)| v.clone());
+            if let Some((provider, model)) = route_here {
+                meta.provider = Some(provider.clone());
+                meta.model = Some(model.clone());
+            }
+        }
+        if event_type == "request/header" {
+            meta.header_reason = Some(
+                data.get("reason")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("initial")
+                    .to_string(),
+            );
+            meta.system = data
+                .get("system")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+        }
+        let populated = event_type == "assistant/message"
+            || event_type == "request/header"
+            || meta.turn.is_some();
+        populated.then_some(meta)
+    }
+}
+
+/// Display projection order (2026-10-26): the kernel surface fold shadows the
+/// range a compaction checkpoint replaced, which is right for the model
+/// window but wrong for the UI transcript — the contract is "no rendered row
+/// is ever removed" (compaction affects the model window, not the Desktop
+/// transcript). Re-include the seqs a **user/message** replacement shadowed
+/// (that shape is only ever the compaction checkpoint; its own row is
+/// Plugin-sourced and skipped by the chat projection, while the trace shows
+/// it as a one-line CONTEXT marker). Replacements of any other type — the
+/// tool-result prune stubs — keep shadowing their original, else the stub and
+/// the original would render twice.
+fn display_seq_order(
+    session: &starriver_kernel::session::Session,
+    by_seq: &HashMap<u64, &SessionEvent>,
+) -> Vec<u64> {
+    let fold = session.surface();
+    let mut seqs = fold.nodes.clone();
+    for replacement in &fold.replacements {
+        let Some(event) = by_seq.get(&replacement.seq) else {
+            continue;
+        };
+        if event.event_type == "user/message" {
+            seqs.extend(replacement.shadowed_seqs.iter().copied());
+        }
+    }
+    seqs.sort_unstable();
+    seqs.dedup();
+    seqs
+}
+
 pub(crate) async fn load_projection_parts(
     runtime: &crate::RuntimeInner,
     session_id: &str,
@@ -199,96 +341,8 @@ pub(crate) async fn load_projection_parts(
             }
         }
     }
-    // Instrumentation inputs: step/start times per (turn, step), first chunk
-    // time per assistant/message (via its cited chunk seqs), and the active
-    // request route (request/header carries provider/model; its key includes
-    // the system string so any change re-logs it).
-    let mut step_starts: HashMap<(u32, u32), u64> = HashMap::new();
-    let mut route_by_seq: std::collections::BTreeMap<u64, (String, String)> = Default::default();
-    let event_time: HashMap<u64, u64> = inspection.events.iter().map(|e| (e.seq, e.time)).collect();
-    for event in inspection.events.iter() {
-        match event.event_type.as_str() {
-            "step/start" => {
-                if let (Some(t), Some(st)) = (
-                    event.data.get("turn").and_then(JsonValue::as_u64),
-                    event.data.get("step").and_then(JsonValue::as_u64),
-                ) {
-                    step_starts
-                        .entry((t as u32, st as u32))
-                        .or_insert(event.time);
-                }
-            }
-            "assistant/message" => {
-                // First-chunk timing is derived per entry in aux_meta.
-            }
-            "request/header" => {
-                let config = event.data.get("config");
-                if let (Some(provider), Some(model)) = (
-                    config
-                        .and_then(|c| c.get("provider"))
-                        .and_then(JsonValue::as_str),
-                    config
-                        .and_then(|c| c.get("model"))
-                        .and_then(JsonValue::as_str),
-                ) {
-                    route_by_seq.insert(event.seq, (provider.to_string(), model.to_string()));
-                }
-            }
-            _ => {}
-        }
-    }
-    let aux_meta = |seq: u64,
-                    event_type: &str,
-                    data: &JsonValue,
-                    source_seqs: &[u64]|
-     -> Option<SurfaceMeta> {
-        let mut meta = SurfaceMeta::default();
-        if matches!(event_type, "assistant/message" | "tool/result") {
-            meta.turn = data
-                .get("turn")
-                .and_then(JsonValue::as_u64)
-                .map(|v| v as u32);
-            meta.step = data
-                .get("step")
-                .and_then(JsonValue::as_u64)
-                .map(|v| v as u32);
-        }
-        if event_type == "assistant/message" {
-            if let (Some(turn), Some(step)) = (meta.turn, meta.step) {
-                meta.step_start_ms = step_starts.get(&(turn, step)).copied();
-            }
-            meta.first_chunk_ms = source_seqs
-                .iter()
-                .filter_map(|sq| event_time.get(sq))
-                .min()
-                .copied();
-            let route_here = route_by_seq
-                .range(..=seq)
-                .next_back()
-                .map(|(_, v)| v.clone());
-            if let Some((provider, model)) = route_here {
-                meta.provider = Some(provider.clone());
-                meta.model = Some(model.clone());
-            }
-        }
-        if event_type == "request/header" {
-            meta.header_reason = Some(
-                data.get("reason")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("initial")
-                    .to_string(),
-            );
-            meta.system = data
-                .get("system")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string);
-        }
-        let populated = event_type == "assistant/message"
-            || event_type == "request/header"
-            || meta.turn.is_some();
-        populated.then_some(meta)
-    };
-    for seq in session.surface().nodes {
+    let aux = LedgerAux::new(&inspection.events);
+    for seq in display_seq_order(&session, &by_seq) {
         let Some(event) = by_seq.get(&seq) else {
             continue;
         };
@@ -338,7 +392,7 @@ pub(crate) async fn load_projection_parts(
             usage,
             message: decoded.clone(),
             data: event.data.clone(),
-            meta: aux_meta(
+            meta: aux.meta(
                 seq,
                 &event.event_type,
                 &event.data,
@@ -394,6 +448,26 @@ pub(crate) async fn load_projection_parts(
         .collect::<Vec<_>>();
     let mut aux = turn_ends;
     aux.extend(headers);
+    // Context compaction checkpoints: log-only events (no surface op) that
+    // used to be dropped here — the live stream shows the fold row via
+    // UiEvent::Compaction, but a reload rebuilt the transcript WITHOUT it and
+    // the checkpoint vanished from the Desktop UI (2026-10-26). Merge them in
+    // at their seq position; the projections decide how to render them.
+    aux.extend(
+        inspection
+            .events
+            .iter()
+            .filter(|event| event.event_type == "compaction/summary")
+            .map(|event| SurfaceEntry {
+                seq: event.seq,
+                time: event.time,
+                event_type: "compaction/summary".into(),
+                usage: None,
+                message: None,
+                data: event.data.clone(),
+                meta: None,
+            }),
+    );
     if aux.is_empty() {
         return Ok((pairs, tool_names));
     }
@@ -416,6 +490,270 @@ pub(crate) async fn load_projection_parts(
         }
     }
     Ok((merged, tool_names))
+}
+
+/// D4: the last `turn/end` reason for a session — `(kind, failure_message)`.
+/// `turn/end` is log-only (never a surface node), so this reads the raw log
+/// directly rather than the projected surface. `None` when the session is
+/// unknown or has no `turn/end` yet. The reason payload is nested under
+/// `reason` (`{turn, reason:{kind, failure?}}`).
+pub(crate) async fn load_last_turn_end_reason(
+    runtime: &crate::RuntimeInner,
+    session_id: &str,
+) -> Option<(String, Option<String>)> {
+    let inspection = runtime
+        .persistence
+        .coordinator()
+        .load(SessionId(session_id.to_string()))
+        .ok()?;
+    let last = inspection
+        .events
+        .iter()
+        .filter(|event| event.event_type == "turn/end")
+        .max_by_key(|event| event.seq)?;
+    let reason = last.data.get("reason")?;
+    let kind = reason.as_str_at("kind")?.to_string();
+    let failure_message = reason
+        .get("failure")
+        .and_then(|failure| failure.as_str_at("message"))
+        .map(str::to_string);
+    Some((kind, failure_message))
+}
+
+/// Full-history archive projection (`session.archive`): identical decode to
+/// `load_projection_parts`, but driven directly by the persisted ledger in
+/// seq order — the kernel surface fold (compaction/summary shadowing) is
+/// NEVER applied, so entries shadowed by a context compaction still project.
+/// Compaction checkpoints come back as their own SurfaceEntry rows
+/// (`compaction/summary`, message None) for `project_archive_trace` to label.
+/// Returns `(entries, compaction_count, tool_names)`.
+pub(crate) async fn load_archive_parts(
+    runtime: &crate::RuntimeInner,
+    session_id: &str,
+) -> anyhow::Result<(Vec<SurfaceEntry>, u32, HashMap<String, String>)> {
+    ensure_durable(runtime).await?;
+    let inspection = runtime
+        .persistence
+        .coordinator()
+        .load(SessionId(session_id.to_string()))
+        .map_err(|error| anyhow::anyhow!("load {session_id}: {error}"))?;
+    let aux = LedgerAux::new(&inspection.events);
+    let mut tool_names: HashMap<String, String> = HashMap::new();
+    for event in inspection.events.iter() {
+        if event.event_type == "tool/call" {
+            if let (Some(call_id), Some(name)) = (
+                event.data.get("callId").and_then(JsonValue::as_str),
+                event.data.get("name").and_then(JsonValue::as_str),
+            ) {
+                tool_names.insert(call_id.to_string(), name.to_string());
+            }
+        }
+    }
+    let mut out: Vec<SurfaceEntry> = Vec::new();
+    let mut compactions: u32 = 0;
+    for event in inspection.events.iter() {
+        let seq = event.seq;
+        match event.event_type.as_str() {
+            "user/message" => match KernelMessage::from_json(event.data.clone()) {
+                Ok(message) => out.push(SurfaceEntry {
+                    seq,
+                    time: event.time,
+                    event_type: event.event_type.clone(),
+                    usage: None,
+                    message: Some(message),
+                    data: event.data.clone(),
+                    meta: None,
+                }),
+                Err(error) => {
+                    tracing::warn!(session = %session_id, seq, %error, "archive: undecodable user entry skipped");
+                }
+            },
+            "assistant/message" | "tool/result" => {
+                let usage = event.data.get("usage").and_then(|u| {
+                    Some((
+                        u.get("inputTokens").and_then(JsonValue::as_u64)?,
+                        u.get("outputTokens").and_then(JsonValue::as_u64)?,
+                    ))
+                });
+                let inner = event
+                    .data
+                    .get("message")
+                    .cloned()
+                    .unwrap_or(JsonValue::Null);
+                let decoded: Option<KernelMessage> = match KernelMessage::from_json(inner) {
+                    Ok(message) if message.content.is_empty() => None,
+                    Ok(message) => Some(message),
+                    Err(error) => {
+                        tracing::warn!(session = %session_id, seq, %error, "archive: undecodable log entry skipped");
+                        continue;
+                    }
+                };
+                out.push(SurfaceEntry {
+                    seq,
+                    time: event.time,
+                    event_type: event.event_type.clone(),
+                    usage,
+                    message: decoded,
+                    data: event.data.clone(),
+                    meta: aux.meta(
+                        seq,
+                        &event.event_type,
+                        &event.data,
+                        &event.source_event_seqs,
+                    ),
+                });
+            }
+            "turn/end" => out.push(SurfaceEntry {
+                seq,
+                time: event.time,
+                event_type: "turn/end".into(),
+                usage: None,
+                message: None,
+                data: event.data.clone(),
+                meta: None,
+            }),
+            "request/header" => {
+                let system = event.data.get("system").and_then(JsonValue::as_str);
+                let reason = event
+                    .data
+                    .get("reason")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("initial");
+                out.push(SurfaceEntry {
+                    seq,
+                    time: event.time,
+                    event_type: "request/header".into(),
+                    usage: None,
+                    message: None,
+                    data: JsonValue::Null,
+                    meta: Some(SurfaceMeta {
+                        header_reason: Some(reason.to_string()),
+                        system: system.map(str::to_string),
+                        ..Default::default()
+                    }),
+                });
+            }
+            "compaction/summary" => {
+                compactions += 1;
+                out.push(SurfaceEntry {
+                    seq,
+                    time: event.time,
+                    event_type: "compaction/summary".into(),
+                    usage: None,
+                    message: None,
+                    data: event.data.clone(),
+                    meta: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok((out, compactions, tool_names))
+}
+
+/// Trace projection for the archive: the folded projection plus labeled
+/// CONTEXT rows for every compaction checkpoint, merged in seq order.
+pub(crate) fn project_archive_trace(
+    entries: Vec<SurfaceEntry>,
+    tool_names: &HashMap<String, String>,
+) -> (Vec<types::SessionTraceEntry>, u32) {
+    let mut compactions: u32 = 0;
+    let mut marks: Vec<types::SessionTraceEntry> = Vec::new();
+    for entry in &entries {
+        if entry.event_type != "compaction/summary" {
+            continue;
+        }
+        compactions += 1;
+        let summary = entry
+            .data
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let shadowed = |key: &str| entry.data.get(key).and_then(JsonValue::as_u64);
+        let mut text = String::from("[context compaction]\n\n");
+        if summary.trim().is_empty() {
+            text.push_str("(no summary text recorded)");
+        } else {
+            text.push_str(&summary);
+        }
+        if let (Some(start), Some(end)) = (shadowed("shadowedStart"), shadowed("shadowedEnd")) {
+            text.push_str(&format!("\n\n(entries {start}–{end} folded out of the live context; they remain in the ledger and are shown around this row.)"));
+        }
+        marks.push(types::SessionTraceEntry {
+            kind: "compaction".to_string(),
+            text,
+            tool_name: None,
+            tool_input: None,
+            tool_output: None,
+            tool_ok: None,
+            seq: entry.seq as f64,
+            time_ms: entry.time as f64,
+            turn: None,
+            step: None,
+            input_tokens: None,
+            output_tokens: None,
+            provider: None,
+            model: None,
+            duration_ms: None,
+            ttft_ms: None,
+            meta: None,
+        });
+    }
+    let mut rows = project_trace_entries(entries, tool_names);
+    if !marks.is_empty() {
+        rows.extend(marks);
+        rows.sort_by(|a, b| {
+            a.seq
+                .partial_cmp(&b.seq)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    (rows, compactions)
+}
+
+/// Chat-view archive projection (`session.archiveMessages`): the folded
+/// projection plus a `compaction`-role row per checkpoint — the same shape
+/// the live stream emits (UiEvent::Compaction → role "compaction"), so the
+/// UI renders archive markers identically to live ones.
+pub(crate) fn project_archive_chat_messages(
+    entries: Vec<SurfaceEntry>,
+    tool_names: &HashMap<String, String>,
+) -> Vec<types::ChatMessage> {
+    let mut marks: Vec<(u64, u64, String)> = Vec::new();
+    for entry in &entries {
+        if entry.event_type != "compaction/summary" {
+            continue;
+        }
+        let summary = entry
+            .data
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        marks.push((entry.seq, entry.time, summary));
+    }
+    let mut rows = project_chat_messages(entries, tool_names);
+    for (seq, time, summary) in marks {
+        let pos = rows
+            .iter()
+            .position(|r| matches!(r.seq, Some(rs) if rs > seq))
+            .unwrap_or(rows.len());
+        rows.insert(
+            pos,
+            types::ChatMessage {
+                role: "compaction".to_string(),
+                content: summary,
+                seq: Some(seq),
+                ts: Some(time),
+                usage: None,
+                duration_ms: None,
+                done_ts: None,
+                file_changes: None,
+            },
+        );
+    }
+    rows
 }
 
 fn role_str(role: &MessageRole) -> &'static str {
@@ -442,18 +780,10 @@ pub(crate) fn flatten_blocks(blocks: &[ContentBlock]) -> String {
             } => {
                 let name = name.clone().unwrap_or_default();
                 // WI-47 Phase B: lossless conversion (a String argument —
-                // malformed ingress — yields no keys, as before).
+                // malformed ingress — shows verbatim via tool_call_arg).
                 let parsed: Option<serde_json::Value> = arguments.to_serde_json().ok();
-                let arg = ["file", "path", "command"]
-                    .iter()
-                    .find_map(|key| {
-                        parsed
-                            .as_ref()
-                            .and_then(|value| value.get(*key))
-                            .and_then(|value| value.as_str())
-                    })
-                    .unwrap_or("");
-                Some(tool_call_label(&name, arg))
+                let arg = tool_call_arg(parsed.as_ref());
+                Some(tool_call_label(&name, &arg))
             }
             ContentBlock::ToolResult {
                 call_id: _,
@@ -491,6 +821,81 @@ pub(crate) fn display_pieces(
     ts: u64,
 ) -> Vec<types::ChatMessage> {
     let mut out: Vec<types::ChatMessage> = Vec::new();
+    // Multimodal user input (text + attached images) must stay ONE display row:
+    // both frontend views derive turns from user rows, so a split row would
+    // open a phantom turn per attachment (2026-11-13: the trajectory showed
+    // 8 turns for 6 real ones). Tool blocks inside a user message (the
+    // kernel's tool-result feedback) keep their own rows — they are role
+    // "tool" and never anchor a turn.
+    if role == "user" {
+        let mut merged = String::new();
+        for block in blocks {
+            let piece = match block {
+                ContentBlock::Text(text) => text.clone(),
+                ContentBlock::Image { attachment } => {
+                    let Some(file_id) = attachment.as_str_at("fileId") else {
+                        continue;
+                    };
+                    let media = attachment.as_str_at("mediaType").unwrap_or("image");
+                    format!("![图片 {media}]({file_id})")
+                }
+                _ => continue,
+            };
+            if !merged.is_empty() {
+                merged.push('\n');
+            }
+            merged.push_str(&piece);
+        }
+        if !merged.is_empty() {
+            out.push(types::ChatMessage {
+                role: role.to_string(),
+                content: merged,
+                ts: Some(ts),
+                usage: None,
+                duration_ms: None,
+                done_ts: None,
+                file_changes: None,
+                seq: None,
+            });
+        }
+        for block in blocks {
+            match block {
+                ContentBlock::ToolCall {
+                    name, arguments, ..
+                } => {
+                    let parsed: Option<serde_json::Value> = arguments.to_serde_json().ok();
+                    let arg = tool_call_arg(parsed.as_ref());
+                    out.push(types::ChatMessage {
+                        role: "tool".to_string(),
+                        content: tool_call_label(&name.clone().unwrap_or_default(), &arg),
+                        ts: Some(ts),
+                        usage: None,
+                        duration_ms: None,
+                        done_ts: None,
+                        file_changes: None,
+                        seq: None,
+                    });
+                }
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => {
+                    let head = if *is_error { "✗" } else { "✓" };
+                    out.push(types::ChatMessage {
+                        role: "tool".to_string(),
+                        content: format!("{head}\n{}", flatten_blocks(content)),
+                        ts: Some(ts),
+                        usage: None,
+                        duration_ms: None,
+                        done_ts: None,
+                        file_changes: None,
+                        seq: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        return out;
+    }
     for block in blocks {
         match block {
             ContentBlock::Text(text) => out.push(types::ChatMessage {
@@ -530,20 +935,12 @@ pub(crate) fn display_pieces(
             } => {
                 let name = name.clone().unwrap_or_default();
                 // WI-47 Phase B: lossless conversion (a String argument —
-                // malformed ingress — yields no keys, as before).
+                // malformed ingress — shows verbatim via tool_call_arg).
                 let parsed: Option<serde_json::Value> = arguments.to_serde_json().ok();
-                let arg = ["file", "path", "command"]
-                    .iter()
-                    .find_map(|key| {
-                        parsed
-                            .as_ref()
-                            .and_then(|value| value.get(*key))
-                            .and_then(|value| value.as_str())
-                    })
-                    .unwrap_or("");
+                let arg = tool_call_arg(parsed.as_ref());
                 out.push(types::ChatMessage {
                     role: "tool".to_string(),
-                    content: tool_call_label(&name, arg),
+                    content: tool_call_label(&name, &arg),
                     ts: Some(ts),
                     usage: None,
                     duration_ms: None,
@@ -625,7 +1022,11 @@ pub(crate) fn project_chat_messages(
                 }
                 if let Some(message) = entry.message {
                     let role = role_str(&message.role);
-                    stamp_seq(&mut out, display_pieces(&role, &message.content, entry.time), entry.seq);
+                    stamp_seq(
+                        &mut out,
+                        display_pieces(&role, &message.content, entry.time),
+                        entry.seq,
+                    );
                 }
             }
             "assistant/message" => {
@@ -648,7 +1049,11 @@ pub(crate) fn project_chat_messages(
             "tool/result" => {
                 if let Some(message) = &entry.message {
                     let role = role_str(&message.role);
-                    stamp_seq(&mut out, display_pieces(&role, &message.content, entry.time), entry.seq);
+                    stamp_seq(
+                        &mut out,
+                        display_pieces(&role, &message.content, entry.time),
+                        entry.seq,
+                    );
                     for block in &message.content {
                         let ContentBlock::ToolResult {
                             call_id,
@@ -730,10 +1135,42 @@ pub(crate) fn project_chat_messages(
                     );
                 }
             }
+            "compaction/summary" => {
+                // Context compaction checkpoint: re-emit the fold row on
+                // history reload (parity with the live UiEvent::Compaction
+                // path) — the renderer renders role "compaction" as a
+                // CompactionRow disclosure. Empty-summary checkpoints
+                // (start/end bookkeeping) stay silent.
+                let summary = entry
+                    .data
+                    .get("summary")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                if !summary.trim().is_empty() {
+                    stamp_seq(
+                        &mut out,
+                        vec![types::ChatMessage {
+                            role: "compaction".to_string(),
+                            content: summary.to_string(),
+                            ts: Some(entry.time),
+                            usage: None,
+                            duration_ms: None,
+                            done_ts: None,
+                            file_changes: None,
+                            seq: None,
+                        }],
+                        entry.seq,
+                    );
+                }
+            }
             _ => {
                 if let Some(message) = entry.message {
                     let role = role_str(&message.role);
-                    stamp_seq(&mut out, display_pieces(&role, &message.content, entry.time), entry.seq);
+                    stamp_seq(
+                        &mut out,
+                        display_pieces(&role, &message.content, entry.time),
+                        entry.seq,
+                    );
                 }
             }
         }
@@ -742,15 +1179,17 @@ pub(crate) fn project_chat_messages(
 }
 
 /// Project surface entries into TrajectoryView trace entries: every content
-/// 逐字节实时一致（开放回合快照流）：开放回合切片。
-/// 从最后一条 `user/message`（含）切到末尾——其后的回合头/工具/助手内容都在
-/// 区间内，全量投影在该区间上与切片投影逐条一致。返回 `(turn_index, 切片)`；
-/// turn_index 为切片之前的 user/message 条数（0-based 回合序号）。
-/// 无 user 条目（回合尚未开始）→ None。
-pub(crate) fn open_turn_slice(
-    mut entries: Vec<SurfaceEntry>,
-) -> Option<(u32, Vec<SurfaceEntry>)> {
-    let last_user = entries.iter().rposition(|e| e.event_type == "user/message")?;
+/// Byte-for-byte live consistency (open-turn snapshot stream): the open-turn
+/// slice. Cut from the last `user/message` (inclusive) to the end — the turn
+/// header / tool / assistant content after it all fall inside the range, and
+/// the full projection agrees entry-by-entry with the slice projection over
+/// that range. Returns `(turn_index, slice)`; turn_index is the count of
+/// user/message entries before the slice (0-based turn ordinal). No user
+/// entry (the turn has not started) → None.
+pub(crate) fn open_turn_slice(mut entries: Vec<SurfaceEntry>) -> Option<(u32, Vec<SurfaceEntry>)> {
+    let last_user = entries
+        .iter()
+        .rposition(|e| e.event_type == "user/message")?;
     let turn_index = entries[..=last_user]
         .iter()
         .filter(|e| e.event_type == "user/message")
@@ -760,8 +1199,8 @@ pub(crate) fn open_turn_slice(
     Some((turn_index, slice))
 }
 
-/// 由切片构建 TraceSnapshot 事件（`project_trace_entries` 同源投影；
-/// 相同内容跳过由调用方哈希完成）。
+/// Build a TraceSnapshot event from the slice (same-source projection via
+/// `project_trace_entries`; identical-content skipping is hashed by the caller).
 pub(crate) fn build_trace_snapshot(
     session_id: &str,
     epoch: u64,
@@ -786,6 +1225,18 @@ pub(crate) fn build_trace_snapshot(
 /// for reasoning blocks, tool_use with name+input, tool_result with output+ok).
 /// Plugin-sourced plumbing messages (runtime-context snapshots) are excluded,
 /// matching project_chat_messages.
+/// WI-265: presentation meta is persisted verbatim on the `tool/result` event
+/// data (agent-loop `append_tool_result`); surface it on tool_result trace rows
+/// so replay renders `meta.ui` widgets exactly like the live path. Only
+/// tool/result events carry it; absent/malformed meta → None, keeping old
+/// sessions' JSON shape byte-identical (skip_serializing_if).
+fn tool_result_meta(entry: &SurfaceEntry) -> Option<serde_json::Value> {
+    if entry.event_type != "tool/result" {
+        return None;
+    }
+    entry.data.get("meta").and_then(|v| v.to_serde_json().ok())
+}
+
 pub(crate) fn project_trace_entries(
     entries: Vec<SurfaceEntry>,
     tool_names: &HashMap<String, String>,
@@ -808,6 +1259,7 @@ pub(crate) fn project_trace_entries(
         model: None,
         duration_ms: None,
         ttft_ms: None,
+        meta: None,
     };
     for entry in entries {
         if entry.event_type == "request/header" {
@@ -839,13 +1291,47 @@ pub(crate) fn project_trace_entries(
                 model: None,
                 duration_ms: None,
                 ttft_ms: None,
+                meta: None,
             });
+            continue;
+        }
+        if entry.event_type == "compaction/summary" {
+            // Context compaction checkpoint: a CONTEXT row so the ledger shows
+            // where the model window was folded (chat re-renders the same
+            // checkpoint as its CompactionRow fold).
+            let summary = entry
+                .data
+                .get("summary")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            if !summary.trim().is_empty() {
+                out.push(types::SessionTraceEntry {
+                    kind: "context".to_string(),
+                    text: format!("[context compaction]\n\n{summary}"),
+                    tool_name: None,
+                    tool_input: None,
+                    tool_output: None,
+                    tool_ok: None,
+                    seq: entry.seq as f64,
+                    time_ms: entry.time as f64,
+                    turn: None,
+                    step: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    provider: None,
+                    model: None,
+                    duration_ms: None,
+                    ttft_ms: None,
+                    meta: None,
+                });
+            }
             continue;
         }
         let entry_seq = entry.seq;
         let entry_time = entry.time;
         let entry_meta = entry.meta.clone();
         let entry_usage = entry.usage;
+        let result_meta = tool_result_meta(&entry);
         let Some(message) = entry.message else {
             continue;
         };
@@ -897,12 +1383,62 @@ pub(crate) fn project_trace_entries(
                 model: None,
                 duration_ms: None,
                 ttft_ms: None,
+                meta: None,
             };
             base_fields(&mut row);
             out.push(row);
             continue;
         }
         let role = role_str(&message.role);
+        // Multimodal user input stays ONE user row (see display_pieces): each
+        // user row anchors a trajectory turn, so a split row would open a
+        // phantom turn per attachment. Tool blocks keep their own rows.
+        if role == "user" {
+            let mut merged = String::new();
+            for block in &message.content {
+                let piece = match block {
+                    ContentBlock::Text(text) => text.clone(),
+                    ContentBlock::Image { attachment } => {
+                        let text = if let Some(file_id) = attachment.as_str_at("fileId") {
+                            let media = attachment.as_str_at("mediaType").unwrap_or("image");
+                            format!("![图片 {media}]({file_id})")
+                        } else if let Some(url) = attachment.as_str_at("url") {
+                            format!("![image]({url})")
+                        } else {
+                            continue;
+                        };
+                        text
+                    }
+                    _ => continue,
+                };
+                if !merged.is_empty() {
+                    merged.push('\n');
+                }
+                merged.push_str(&piece);
+            }
+            if !merged.is_empty() {
+                let mut row = empty_row();
+                row.kind = "user".to_string();
+                row.text = merged;
+                base_fields(&mut row);
+                out.push(row);
+            }
+            for block in &message.content {
+                if let ContentBlock::ToolResult {
+                    content, is_error, ..
+                } = block
+                {
+                    let mut row = empty_row();
+                    row.kind = "tool_result".to_string();
+                    row.tool_output = Some(flatten_blocks(content));
+                    row.tool_ok = Some(!*is_error);
+                    row.meta = result_meta.clone();
+                    base_fields(&mut row);
+                    out.push(row);
+                }
+            }
+            continue;
+        }
         for block in &message.content {
             match block {
                 ContentBlock::Text(text) => {
@@ -949,6 +1485,7 @@ pub(crate) fn project_trace_entries(
                     row.kind = "tool_result".to_string();
                     row.tool_output = Some(flatten_blocks(content));
                     row.tool_ok = Some(!*is_error);
+                    row.meta = result_meta.clone();
                     base_fields(&mut row);
                     out.push(row);
                 }
@@ -975,7 +1512,7 @@ pub(crate) fn project_trace_entries(
             }
         }
     }
- // The initial system prompt belongs to the session preamble (pins
+    // The initial system prompt belongs to the session preamble (pins
     // "Initial System Prompt" to the top), but the ledger logs it at
     // first-request time — AFTER turn 1's user message. Hoist the first
     // `reason: "initial"` header row to the front; later "(changed)" headers
@@ -1186,6 +1723,418 @@ async fn session_plan_planning(runtime: &crate::RuntimeInner, session_id: &str) 
     }
 }
 
+/// WI-249: close dangling `approval/asked` audit pairs left by a previous
+/// process. At boot no turn can be live, so an asked without a paired
+/// decided is a request whose asker (and oneshot answerer) died with the
+/// old daemon: no UI can ever answer it, and the unpaired asked would poison
+/// later bridge claims (the both-absent callId pairing). Append
+/// `approval/decided {outcome: cancelled, reason: daemon-restart}` to
+/// restore the audit invariant ("every asked gets decided"); the next
+/// continue rebuilds the transcript via the interrupted-anchor path.
+/// Idempotent — a second pass finds every pair closed and appends nothing.
+///
+/// BUG-205: takes the persistence handle directly (NOT `&RuntimeInner`) and
+/// never touches the runtime inner lock. The scan decompresses every
+/// session's full log; holding the inner lock across it serialized the UI's
+/// `listWorkspaces`/`listSessions` (both lock inner) and — via the boot
+/// `.join()` — blocked runtime construction itself, so workspaces/sessions
+/// took seconds to appear. Boot has no resident agent, so every read/append
+/// here is the cold path; `execute` gates on completion separately.
+pub(crate) async fn reconcile_dangling_approvals(
+    persistence: &starriver_session_persistence::SqliteSessionPersistence,
+) {
+    if let Err(error) = persistence.flush().await {
+        tracing::warn!(%error, "approval reconcile skipped: flush failed");
+        return;
+    }
+    let headers = match persistence.coordinator().list() {
+        Ok(headers) => headers,
+        Err(error) => {
+            tracing::warn!(%error, "approval reconcile skipped: cannot list headers");
+            return;
+        }
+    };
+    for header in headers {
+        let session_id = header.id.clone();
+        let events = match persistence.coordinator().load(session_id.clone()) {
+            Ok(inspection) => inspection.events,
+            Err(error) => {
+                tracing::warn!(session = %session_id.0, %error, "approval reconcile: read failed");
+                continue;
+            }
+        };
+        let Some(id) = starriver_agent_loop::approval::dangling_approval_in(&events) else {
+            continue;
+        };
+        let prepared = match persistence.coordinator().prepare(session_id.clone(), None).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(session = %session_id.0, %error, "approval reconcile: prepare failed");
+                continue;
+            }
+        };
+        let appended = prepared.session.append_with(
+            "approval/decided",
+            JsonValue::Object(vec![
+                ("id".into(), JsonValue::String(id)),
+                ("outcome".into(), JsonValue::String("cancelled".into())),
+                (
+                    "reason".into(),
+                    JsonValue::String("daemon-restart".into()),
+                ),
+            ]),
+            AppendOptions::default(),
+        );
+        match appended {
+            Ok(_) => {
+                if let Err(error) = persistence.flush().await {
+                    tracing::warn!(session = %session_id.0, %error, "approval reconcile: flush failed");
+                }
+                tracing::info!(
+                    session = %session_id.0,
+                    "closed dangling approval pair (daemon restart)"
+                );
+            }
+            Err(error) => tracing::warn!(session = %session_id.0, %error, "approval reconcile: append failed"),
+        }
+        drop(prepared);
+    }
+}
+
+#[cfg(test)]
+mod approval_reconcile_tests {
+    //! BUG-205: the boot reconciliation closes dangling approval pairs using
+    //! only the persistence handle (no runtime inner lock), and is idempotent.
+    use super::*;
+
+    fn temp_persistence() -> Arc<starriver_session_persistence::SqliteSessionPersistence> {
+        Arc::new(
+            starriver_session_persistence::SqliteSessionPersistence::open_with_bus(
+                std::env::temp_dir().join(format!("reconcile-{}.db", uuid::Uuid::new_v4())),
+                cordis_rslite::EventBus::new(),
+            )
+            .unwrap(),
+        )
+    }
+
+    async fn seed_dangling_ask(
+        persistence: &starriver_session_persistence::SqliteSessionPersistence,
+        sid: &str,
+        ask_id: &str,
+    ) {
+        let header = starriver_kernel::session::SessionHeader::new(SessionId(sid.to_string()));
+        let asked = SessionEvent {
+            seq: 0,
+            time: 1,
+            event_type: "approval/asked".into(),
+            data: JsonValue::Object(vec![("id".into(), JsonValue::String(ask_id.to_string()))]),
+            surface_op: None,
+            source_event_seqs: vec![],
+        };
+        persistence
+            .coordinator()
+            .append(SessionId(sid.to_string()), header, vec![asked])
+            .await
+            .unwrap();
+        persistence.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_closes_dangling_ask_and_is_idempotent() {
+        let persistence = temp_persistence();
+        seed_dangling_ask(&persistence, "s-dangling", "ask-1").await;
+
+        // First pass closes the pair (persistence-only; no inner lock needed).
+        reconcile_dangling_approvals(&persistence).await;
+        let events = persistence
+            .coordinator()
+            .load(SessionId("s-dangling".into()))
+            .unwrap()
+            .events;
+        let decided = events
+            .iter()
+            .find(|e| e.event_type == "approval/decided")
+            .expect("a decided event must be appended");
+        assert_eq!(decided.data.as_str_at("id"), Some("ask-1"));
+        assert_eq!(decided.data.as_str_at("outcome"), Some("cancelled"));
+        assert_eq!(decided.data.as_str_at("reason"), Some("daemon-restart"));
+        let n = events.len();
+
+        // Second pass finds the pair closed and appends nothing.
+        reconcile_dangling_approvals(&persistence).await;
+        let events2 = persistence
+            .coordinator()
+            .load(SessionId("s-dangling".into()))
+            .unwrap()
+            .events;
+        assert_eq!(events2.len(), n, "idempotent: no new events on the second pass");
+    }
+
+    // ── BUG-205 branch matrix: every read/append outcome of the scan ──
+
+    /// Seed a session with an arbitrary event sequence (seq assigned 0..n).
+    async fn seed_events(
+        persistence: &starriver_session_persistence::SqliteSessionPersistence,
+        sid: &str,
+        events: Vec<(&str, JsonValue)>,
+    ) {
+        let header = starriver_kernel::session::SessionHeader::new(SessionId(sid.to_string()));
+        let built: Vec<SessionEvent> = events
+            .into_iter()
+            .enumerate()
+            .map(|(i, (ty, data))| SessionEvent {
+                seq: i as u64,
+                time: (i + 1) as u64,
+                event_type: ty.to_string(),
+                data,
+                surface_op: None,
+                source_event_seqs: vec![],
+            })
+            .collect();
+        persistence
+            .coordinator()
+            .append(SessionId(sid.to_string()), header, built)
+            .await
+            .unwrap();
+        persistence.flush().await.unwrap();
+    }
+
+    fn ask(id: &str) -> JsonValue {
+        JsonValue::Object(vec![("id".into(), JsonValue::String(id.to_string()))])
+    }
+
+    fn decided(id: &str) -> JsonValue {
+        JsonValue::Object(vec![
+            ("id".into(), JsonValue::String(id.to_string())),
+            ("outcome".into(), JsonValue::String("allow".into())),
+        ])
+    }
+
+    fn events_of(
+        persistence: &starriver_session_persistence::SqliteSessionPersistence,
+        sid: &str,
+    ) -> Vec<SessionEvent> {
+        persistence
+            .coordinator()
+            .load(SessionId(sid.to_string()))
+            .unwrap()
+            .events
+    }
+
+    fn decided_count(events: &[SessionEvent]) -> usize {
+        events.iter().filter(|e| e.event_type == "approval/decided").count()
+    }
+
+    #[tokio::test]
+    async fn reconcile_leaves_an_already_decided_pair_alone() {
+        let persistence = temp_persistence();
+        seed_events(&persistence, "s-paired", vec![("approval/asked", ask("a")), ("approval/decided", decided("a"))]).await;
+        let before = events_of(&persistence, "s-paired").len();
+        reconcile_dangling_approvals(&persistence).await;
+        let after = events_of(&persistence, "s-paired");
+        assert_eq!(after.len(), before, "a paired ask must not gain another decided");
+        assert_eq!(decided_count(&after), 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_an_empty_store_is_a_noop() {
+        let persistence = temp_persistence();
+        // No sessions at all: the scan must succeed and list nothing.
+        reconcile_dangling_approvals(&persistence).await;
+        assert!(persistence.coordinator().list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconcile_closes_every_dangling_session() {
+        let persistence = temp_persistence();
+        seed_events(&persistence, "s-one", vec![("approval/asked", ask("a1"))]).await;
+        seed_events(&persistence, "s-two", vec![("approval/asked", ask("a2"))]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        for (sid, id) in [("s-one", "a1"), ("s-two", "a2")] {
+            let events = events_of(&persistence, sid);
+            let d = events.iter().find(|e| e.event_type == "approval/decided").expect("decided");
+            assert_eq!(d.data.as_str_at("id"), Some(id));
+            assert_eq!(d.data.as_str_at("reason"), Some("daemon-restart"));
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_touches_only_the_dangling_session_in_a_mix() {
+        let persistence = temp_persistence();
+        seed_events(&persistence, "s-dangling", vec![("approval/asked", ask("a"))]).await;
+        seed_events(&persistence, "s-paired", vec![("approval/asked", ask("b")), ("approval/decided", decided("b"))]).await;
+        seed_events(&persistence, "s-plain", vec![("user/message", JsonValue::Object(vec![]))]).await;
+        let paired_before = events_of(&persistence, "s-paired").len();
+        let plain_before = events_of(&persistence, "s-plain").len();
+        reconcile_dangling_approvals(&persistence).await;
+        assert_eq!(decided_count(&events_of(&persistence, "s-dangling")), 1);
+        assert_eq!(events_of(&persistence, "s-paired").len(), paired_before);
+        assert_eq!(events_of(&persistence, "s-plain").len(), plain_before);
+    }
+
+    #[tokio::test]
+    async fn reconcile_closes_the_newest_unpaired_ask() {
+        let persistence = temp_persistence();
+        // a is answered; b is the newest unanswered ask → b is the dangling one.
+        seed_events(&persistence, "s-seq", vec![
+            ("approval/asked", ask("a")),
+            ("approval/decided", decided("a")),
+            ("approval/asked", ask("b")),
+        ]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        let events = events_of(&persistence, "s-seq");
+        assert_eq!(decided_count(&events), 2);
+        let last = events.iter().rev().find(|e| e.event_type == "approval/decided").unwrap();
+        assert_eq!(last.data.as_str_at("id"), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_treats_a_decided_for_another_id_as_still_dangling() {
+        let persistence = temp_persistence();
+        // The decided names a DIFFERENT id, so ask `a` remains unpaired.
+        seed_events(&persistence, "s-mismatch", vec![("approval/asked", ask("a")), ("approval/decided", decided("other"))]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        let events = events_of(&persistence, "s-mismatch");
+        assert_eq!(decided_count(&events), 2);
+        let appended = events.iter().rev().find(|e| e.event_type == "approval/decided").unwrap();
+        assert_eq!(appended.data.as_str_at("id"), Some("a"));
+        assert_eq!(appended.data.as_str_at("outcome"), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_closes_an_ask_that_carries_no_id() {
+        let persistence = temp_persistence();
+        // No `id` field → the fold yields the empty-string id; the pair is
+        // still dangling and gets a decided with that same (empty) id.
+        seed_events(&persistence, "s-noid", vec![("approval/asked", JsonValue::Object(vec![]))]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        let events = events_of(&persistence, "s-noid");
+        let d = events.iter().find(|e| e.event_type == "approval/decided").expect("decided");
+        assert_eq!(d.data.as_str_at("id"), Some(""));
+    }
+
+    #[tokio::test]
+    async fn reconcile_is_idempotent_across_many_sessions() {
+        let persistence = temp_persistence();
+        seed_events(&persistence, "s-a", vec![("approval/asked", ask("a"))]).await;
+        seed_events(&persistence, "s-b", vec![("approval/asked", ask("b")), ("approval/decided", decided("b"))]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        let a1 = events_of(&persistence, "s-a").len();
+        let b1 = events_of(&persistence, "s-b").len();
+        reconcile_dangling_approvals(&persistence).await;
+        assert_eq!(events_of(&persistence, "s-a").len(), a1);
+        assert_eq!(events_of(&persistence, "s-b").len(), b1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_closes_only_the_newest_when_several_asks_dangle() {
+        let persistence = temp_persistence();
+        // Three unpaired asks: the fold targets the NEWEST only, so exactly
+        // one decided is appended (for c), not one per ask.
+        seed_events(&persistence, "s-many", vec![
+            ("approval/asked", ask("a")),
+            ("approval/asked", ask("b")),
+            ("approval/asked", ask("c")),
+        ]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        let events = events_of(&persistence, "s-many");
+        assert_eq!(decided_count(&events), 1);
+        let d = events.iter().find(|e| e.event_type == "approval/decided").unwrap();
+        assert_eq!(d.data.as_str_at("id"), Some("c"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_preserves_unrelated_events() {
+        let persistence = temp_persistence();
+        seed_events(&persistence, "s-mixed", vec![
+            ("user/message", JsonValue::Object(vec![("text".into(), JsonValue::String("hi".into()))])),
+            ("approval/asked", ask("a")),
+            ("tool/call", JsonValue::Object(vec![("name".into(), JsonValue::String("bash".into()))])),
+        ]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        let events = events_of(&persistence, "s-mixed");
+        // The seeded non-approval events survive untouched, and exactly one
+        // decided is appended. (The persistence may derive extra surface
+        // rows, so assert presence of the seeds rather than a raw count.)
+        assert!(events.iter().any(|e| e.event_type == "user/message"));
+        assert!(events.iter().any(|e| e.event_type == "tool/call"));
+        assert!(events.iter().any(|e| e.event_type == "approval/asked"));
+        assert_eq!(decided_count(&events), 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_tracks_a_set_of_decided_ids_to_find_the_newest_unpaired() {
+        let persistence = temp_persistence();
+        // b and a are answered; c (the newest) is not → c is the dangling one.
+        seed_events(&persistence, "s-set", vec![
+            ("approval/asked", ask("c")),
+            ("approval/asked", ask("b")),
+            ("approval/decided", decided("b")),
+            ("approval/asked", ask("a")),
+            ("approval/decided", decided("a")),
+        ]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        let events = events_of(&persistence, "s-set");
+        assert_eq!(decided_count(&events), 3);
+        let appended = events.iter().rev().find(|e| e.event_type == "approval/decided").unwrap();
+        assert_eq!(appended.data.as_str_at("id"), Some("c"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_noop_when_only_decided_events_exist() {
+        let persistence = temp_persistence();
+        // A decided with no asked at all: nothing is dangling.
+        seed_events(&persistence, "s-onlydec", vec![("approval/decided", decided("a"))]).await;
+        let before = events_of(&persistence, "s-onlydec").len();
+        reconcile_dangling_approvals(&persistence).await;
+        assert_eq!(events_of(&persistence, "s-onlydec").len(), before);
+    }
+
+    #[tokio::test]
+    async fn reconcile_closes_a_dangling_ask_even_without_turn_events() {
+        let persistence = temp_persistence();
+        // dangling_approval_in is a pure newest-unpaired fold; it does not
+        // require an open turn, so a bare asked is still closed at boot.
+        seed_events(&persistence, "s-noturn", vec![("approval/asked", ask("a"))]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        let events = events_of(&persistence, "s-noturn");
+        assert_eq!(decided_count(&events), 1);
+        assert!(!events.iter().any(|e| e.event_type == "turn/start"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_scans_every_session_and_closes_each_dangling_pair() {
+        let persistence = temp_persistence();
+        // Two independent sessions, each with its own unanswered ask: the
+        // boot scan iterates all headers, not just the first.
+        seed_events(&persistence, "s-multi-a", vec![("approval/asked", ask("a"))]).await;
+        seed_events(&persistence, "s-multi-b", vec![("approval/asked", ask("b"))]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        assert_eq!(decided_count(&events_of(&persistence, "s-multi-a")), 1);
+        assert_eq!(decided_count(&events_of(&persistence, "s-multi-b")), 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_in_a_mixed_store_closes_only_the_dangling_session() {
+        let persistence = temp_persistence();
+        // One session already answered, one still dangling: the scan must
+        // skip the paired session (continue) and close only the other.
+        seed_events(&persistence, "s-mixed-done", vec![
+            ("approval/asked", ask("a")),
+            ("approval/decided", decided("a")),
+        ]).await;
+        seed_events(&persistence, "s-mixed-open", vec![("approval/asked", ask("b"))]).await;
+        reconcile_dangling_approvals(&persistence).await;
+        // The answered session keeps exactly its one original decided event.
+        assert_eq!(decided_count(&events_of(&persistence, "s-mixed-done")), 1);
+        // The dangling session gained its cancellation.
+        let open = events_of(&persistence, "s-mixed-open");
+        assert_eq!(decided_count(&open), 1);
+        assert_eq!(open.iter().rev().find(|e| e.event_type == "approval/decided")
+            .unwrap().data.as_str_at("id"), Some("b"));
+    }
+}
+
 /// Cold-read ladder (spec §3.2): for every durable header with no projection
 /// row, refold the log into a replacement row. Only *missing* rows participate
 /// — a stale-but-present row keeps serving until a proper staleness check
@@ -1261,8 +2210,10 @@ async fn reconcile_missing_projections(runtime: &crate::RuntimeInner) {
                             let applies = match source.as_str() {
                                 "user" => true,
                                 "provider" => title_source.as_deref() != Some("user"),
-                                _ => title_source.is_none()
-                                    || title_source.as_deref() == Some("fallback"),
+                                _ => {
+                                    title_source.is_none()
+                                        || title_source.as_deref() == Some("fallback")
+                                }
                             };
                             if applies {
                                 title = Some(new_title);
@@ -1426,11 +2377,7 @@ impl HostRuntime {
     /// WI-107: full-text search across persisted session payloads.
     /// Backend-agnostic (list + load traversal in the persistence query
     /// layer); newest sessions first, at most `limit` hits.
-    pub fn search_session_content(
-        &self,
-        query: String,
-        limit: usize,
-    ) -> Vec<serde_json::Value> {
+    pub fn search_session_content(&self, query: String, limit: usize) -> Vec<serde_json::Value> {
         let inner = self.inner.clone();
         let handle = self.runtime_handle.clone();
         std::thread::spawn(move || {
@@ -1439,10 +2386,7 @@ impl HostRuntime {
                 let Some(ref runtime) = *l else { return vec![] };
                 let store = runtime.persistence.as_ref();
                 match starriver_session_persistence::query::search_sessions(
-                    store,
-                    &query,
-                    limit,
-                    None,
+                    store, &query, limit, None,
                 )
                 .await
                 {
@@ -1543,6 +2487,52 @@ impl HostRuntime {
                     Ok((entries, tool_names)) => project_chat_messages(entries, &tool_names),
                     Err(error) => {
                         tracing::warn!(session = %session_id, %error, "session history unavailable");
+                        vec![]
+                    }
+                }
+            })
+        })
+        .join()
+        .unwrap_or_default()
+    }
+
+    /// D4: sync accessor for the last `turn/end` reason — `(kind,
+    /// failure_message)`. Mirrors `get_session_messages`'s thread+block_on
+    /// pattern so blocking protocol handlers can classify a finished turn
+    /// honestly: a breaker-ended turn is `error`, not a misleading
+    /// `completed`. `None` when the session is unknown or has no turn yet.
+    pub fn last_turn_end_reason(&self, session_id: &str) -> Option<(String, Option<String>)> {
+        let inner = self.inner.clone();
+        let handle = self.runtime_handle.clone();
+        let session_id = session_id.to_string();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let l = inner.lock().await;
+                let Some(ref runtime) = *l else { return None };
+                load_last_turn_end_reason(runtime, &session_id).await
+            })
+        })
+        .join()
+        .ok()
+        .flatten()
+    }
+
+    /// Full-history chat archive (session.archiveMessages): the raw ledger
+    /// transcript INCLUDING compaction-shadowed turns, with `compaction`
+    /// marker rows at their checkpoint positions.
+    pub fn get_session_archive_messages(&self, session_id: String) -> Vec<types::ChatMessage> {
+        let inner = self.inner.clone();
+        let handle = self.runtime_handle.clone();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let l = inner.lock().await;
+                let Some(ref runtime) = *l else { return vec![] };
+                match load_archive_parts(runtime, &session_id).await {
+                    Ok((entries, _compactions, tool_names)) => {
+                        project_archive_chat_messages(entries, &tool_names)
+                    }
+                    Err(error) => {
+                        tracing::warn!(session = %session_id, %error, "session archive unavailable");
                         vec![]
                     }
                 }
@@ -1699,30 +2689,57 @@ impl HostRuntime {
         // NotFound stays Ok (deleting an unknown id is idempotent).
         let outcome: anyhow::Result<()> = std::thread::spawn(move || {
             handle.block_on(async {
-                let l = inner.lock().await;
-                let Some(ref runtime) = *l else {
-                    return Ok(());
+                // Terminal teardown runs AFTER the lock is released: kill is
+                // bounded-quiescent (up to ~1.5s per terminal) and must not
+                // stall every other API call behind the runtime lock.
+                let terminal_service = {
+                    let l = inner.lock().await;
+                    let Some(ref runtime) = *l else {
+                        return Ok(());
+                    };
+                    if let Err(e) = runtime
+                        .persistence
+                        .coordinator()
+                        .remove(SessionId(sid.clone()))
+                    {
+                        match e {
+                            starriver_session_persistence::coordinator::CoordinatorError::Persistence(
+                                starriver_kernel::persistence::PersistenceError::NotFound(_),
+                            ) => {}
+                            other => return Err(anyhow::anyhow!("remove session log: {other}")),
+                        }
+                    }
+                    runtime
+                        .host_store
+                        .delete_session(&sid)
+                        .map_err(|e| anyhow::anyhow!("remove session metadata: {e}"))?;
+                    Some(Arc::clone(&runtime.agent.terminal_service))
                 };
-                if let Err(e) = runtime
-                    .persistence
-                    .coordinator()
-                    .remove(SessionId(sid.clone()))
-                {
-                    match e {
-                        starriver_session_persistence::coordinator::CoordinatorError::Persistence(
-                            starriver_kernel::persistence::PersistenceError::NotFound(_),
-                        ) => {}
-                        other => return Err(anyhow::anyhow!("remove session log: {other}")),
+                // The session is deleted; its background terminals have no
+                // reason to exist (owner destroyed => terminals reclaimed).
+                // Fail-open: a reclaim failure does not roll back the deletion.
+                if let Some(terminals) = terminal_service {
+                    let killed = terminals.kill_owner(&sid);
+                    if killed > 0 {
+                        tracing::info!(session = %sid, killed, "background terminals reaped on session delete");
                     }
                 }
-                runtime
-                    .host_store
-                    .delete_session(&sid)
-                    .map_err(|e| anyhow::anyhow!("remove session metadata: {e}"))
+                Ok(())
             })
         })
         .join()
         .map_err(|_| anyhow::anyhow!("delete thread panicked"))?;
+        // WI-214: the trace-epoch map kept one entry per session id forever —
+        // a slow unbounded leak in a long-running daemon (the map is shared
+        // with plugin_kernel's `TraceSnapContext.epochs` via `Arc::clone`, so
+        // this single removal reclaims both views). Reclaim the entry only
+        // after the durable log + metadata are confirmed gone.
+        if outcome.is_ok() {
+            self.trace_epochs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session_id);
+        }
         outcome
     }
 
@@ -1813,24 +2830,51 @@ impl HostRuntime {
     fn set_session_archived(&self, session_id: String, archived: bool) -> anyhow::Result<()> {
         let inner = self.inner.clone();
         let handle = self.runtime_handle.clone();
-        std::thread::spawn(move || {
+        let sid = session_id.clone();
+        let outcome: anyhow::Result<()> = std::thread::spawn(move || {
             handle.block_on(async {
-                let l = inner.lock().await;
-                match l.as_ref() {
-                    Some(runtime) => append_session_event(
-                        runtime,
-                        &session_id,
-                        "session/archived",
-                        JsonValue::Object(vec![("archived".into(), JsonValue::Bool(archived))]),
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("archive event failed: {e}")),
-                    None => Err(anyhow::anyhow!("runtime not loaded")),
+                // Kill runs outside the lock: kill_owner is bounded-quiescent,
+                // so we must not hold the runtime lock waiting for children to exit.
+                let (result, terminal_service) = {
+                    let l = inner.lock().await;
+                    match l.as_ref() {
+                        Some(runtime) => {
+                            let result = append_session_event(
+                                runtime,
+                                &session_id,
+                                "session/archived",
+                                JsonValue::Object(vec![
+                                    ("archived".into(), JsonValue::Bool(archived)),
+                                ]),
+                            )
+                            .await
+                            .map_err(|e| anyhow::anyhow!("archive event failed: {e}"));
+                            // Archive = the user deliberately ends the session:
+                            // reclaim the background terminals too (terminal state
+                            // is not persisted anyway, so nothing is lost).
+                            // Unarchive does not revive them.
+                            let terminals = if archived && result.is_ok() {
+                                Some(Arc::clone(&runtime.agent.terminal_service))
+                            } else {
+                                None
+                            };
+                            (result, terminals)
+                        }
+                        None => (Err(anyhow::anyhow!("runtime not loaded")), None),
+                    }
+                };
+                if let Some(terminals) = terminal_service {
+                    let killed = terminals.kill_owner(&sid);
+                    if killed > 0 {
+                        tracing::info!(session = %sid, killed, "background terminals reaped on session archive");
+                    }
                 }
+                result
             })
         })
         .join()
-        .map_err(|_| anyhow::anyhow!("thread panicked"))?
+        .map_err(|_| anyhow::anyhow!("thread panicked"))?;
+        outcome
     }
 
     /// Data source for the /unarchive picker: archived sessions only.
@@ -1880,6 +2924,7 @@ impl HostRuntime {
                         path: workspace.path,
                         title: workspace.title,
                         created_at: format_time(workspace.created_at / 1000),
+                        pinned_at: workspace.pinned_at,
                         session_ids: workspace.session_ids,
                     })
                     .collect()
@@ -1906,6 +2951,7 @@ impl HostRuntime {
                         path: workspace.path,
                         title: workspace.title,
                         created_at: format_time(workspace.created_at / 1000),
+                        pinned_at: workspace.pinned_at,
                         session_ids: workspace.session_ids,
                     })
             })
@@ -1948,6 +2994,28 @@ impl HostRuntime {
                     Some(runtime) => runtime
                         .host_store
                         .rename_workspace(&id, &title)
+                        .map_err(|e| anyhow::anyhow!(e)),
+                    None => Err(anyhow::anyhow!("runtime not loaded")),
+                }
+            })
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("thread panicked"))?
+    }
+
+    /// Sidebar pin-to-top toggle: pinned workspaces sort above the rest
+    /// (newest pin first); the ordering lives in host_store's list query.
+    #[api_method("workspaces.pin", permissions = ["workspaces:write"])]
+    pub fn set_workspace_pinned(&self, workspace_id: String, pinned: bool) -> anyhow::Result<()> {
+        let inner = self.inner.clone();
+        let handle = self.runtime_handle.clone();
+        std::thread::spawn(move || {
+            handle.block_on(async {
+                let l = inner.lock().await;
+                match l.as_ref() {
+                    Some(runtime) => runtime
+                        .host_store
+                        .set_workspace_pinned(&workspace_id, pinned)
                         .map_err(|e| anyhow::anyhow!(e)),
                     None => Err(anyhow::anyhow!("runtime not loaded")),
                 }
@@ -2009,10 +3077,13 @@ mod projection_tests {
         // otherwise failures vanish on history reload and consecutive failed inputs get mis-merged into one bubble.
         let failure = JsonValue::Object(vec![
             ("kind".into(), JsonValue::String("error".into())),
-            ("failure".into(), JsonValue::Object(vec![(
-                "message".into(),
-                JsonValue::String("Insufficient balance (code 1113)".into()),
-            )])),
+            (
+                "failure".into(),
+                JsonValue::Object(vec![(
+                    "message".into(),
+                    JsonValue::String("Insufficient balance (code 1113)".into()),
+                )]),
+            ),
         ]);
         let entries = vec![
             user_entry(1),
@@ -2053,6 +3124,102 @@ mod projection_tests {
             ok.iter().all(|m| m.role != "system"),
             "completed turn must not add a system row: {ok:?}"
         );
+    }
+
+    // ── Compaction checkpoints in the projections (2026-10-26) ──
+
+    #[test]
+    fn compacted_turns_stay_in_display_projection() {
+        // Compaction checkpoints land as a user/message Replace; the kernel
+        // surface fold drops the whole replaced range from nodes — that is
+        // model-window semantics. The Desktop transcript contract is "never
+        // delete rows": display_seq_order must revive that range's seqs, while
+        // the single tool/result stand-in from tool-result prune keeps shadowing
+        // the original (else stand-in + original would render twice).
+        use starriver_kernel::session::{AppendOptions, Session as KernelSession, SurfaceOp};
+        let session = KernelSession::new(
+            starriver_kernel::session::SessionId("s".into()),
+            cordis_rslite::EventBus::new(),
+        );
+        let append = |session: &KernelSession, kind: &str, op: Option<SurfaceOp>| {
+            session
+                .append_with(
+                    kind,
+                    JsonValue::Object(Vec::new()),
+                    AppendOptions {
+                        surface_op: op,
+                        source_event_seqs: Vec::new(),
+                    },
+                )
+                .expect("append");
+        };
+        append(&session, "user/message", Some(SurfaceOp::Append)); // 0 — 被压缩
+        append(&session, "assistant/message", Some(SurfaceOp::Append)); // 1 — 被压缩
+        append(&session, "tool/result", Some(SurfaceOp::Append)); // 2 — 被压缩
+        append(&session, "tool/result", Some(SurfaceOp::Append)); // 3 — 被 prune 替身遮蔽
+        append(
+            &session,
+            "tool/result",
+            Some(SurfaceOp::Replace { start: 3, end: 3 }),
+        ); // 4 替身
+        append(
+            &session,
+            "user/message",
+            Some(SurfaceOp::Replace { start: 0, end: 2 }),
+        ); // 5 检查点
+        let events = session.events();
+        let by_seq: HashMap<u64, &SessionEvent> = events.iter().map(|e| (e.seq, e)).collect();
+        assert_eq!(display_seq_order(&session, &by_seq), vec![0, 1, 2, 4, 5]);
+    }
+
+    fn compaction_entry(seq: u64, summary: &str) -> SurfaceEntry {
+        SurfaceEntry {
+            seq,
+            time: 100,
+            event_type: "compaction/summary".into(),
+            data: JsonValue::Object(vec![("summary".into(), JsonValue::String(summary.into()))]),
+            usage: None,
+            message: None,
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn compaction_checkpoint_surfaces_as_fold_row_after_reload() {
+        // The live stream adds the fold row via UiEvent::Compaction; history
+        // reload must re-emit it (role "compaction") or the checkpoint
+        // vanishes from the chat transcript once the session is re-opened.
+        let out = project(vec![
+            user_entry(1),
+            compaction_entry(5, "## Primary Request and Intent\n\n压缩摘要"),
+            assistant_entry(6, "压缩后的回答", None),
+        ]);
+        let row = out
+            .iter()
+            .find(|m| m.role == "compaction")
+            .expect("compaction checkpoint must project into a fold row");
+        assert!(row.content.contains("Primary Request and Intent"));
+        // Prose after the checkpoint still renders.
+        assert!(out
+            .iter()
+            .any(|m| m.role == "assistant" && m.content == "压缩后的回答"));
+        // Empty-summary bookkeeping checkpoints stay silent.
+        let quiet = project(vec![compaction_entry(5, "  ")]);
+        assert!(quiet.iter().all(|m| m.role != "compaction"));
+    }
+
+    #[test]
+    fn compaction_checkpoint_shows_in_trajectory() {
+        let entries = project_trace(vec![
+            trace_user(1, "继续"),
+            compaction_entry(5, "## Primary Request and Intent\n\n压缩摘要"),
+        ]);
+        let row = entries
+            .iter()
+            .find(|e| e.text.contains("context compaction"))
+            .expect("trace must show the compaction checkpoint");
+        assert_eq!(row.kind, "context");
+        assert!(row.text.contains("压缩摘要"));
     }
 
     fn project_with(
@@ -2119,7 +3286,7 @@ mod projection_tests {
                         ]),
                     },
                 ],
-                source: MessageSource::User,
+                source: MessageSource::user(),
             }),
             meta: None,
         };
@@ -2138,20 +3305,21 @@ mod projection_tests {
                         JsonValue::String("data:image/png;base64,AAAA".into()),
                     )]),
                 }],
-                source: MessageSource::User,
+                source: MessageSource::user(),
             }),
             meta: None,
         };
         let out = project(vec![image_with_ref, legacy_inline]);
         let texts: Vec<&str> = out.iter().map(|m| m.content.as_str()).collect();
-        assert!(texts.contains(&"look at this"));
+        // 2026-11-13 phantom-turn fix: text + image merge into ONE user row —
+        // each user row anchors a turn, so a split row would open a phantom
+        // turn per attachment. The image ref must still survive in the row.
+        assert_eq!(out.len(), 1, "multimodal user input is a single row: {texts:?}");
         assert!(
-            texts
-                .iter()
-                .any(|t| *t == "![图片 image/png](sha256:abc123)"),
+            texts[0].starts_with("look at this")
+                && texts[0].contains("![图片 image/png](sha256:abc123)"),
             "{texts:?}"
         );
-        assert_eq!(out.len(), 2, "legacy inline block stays dropped: {texts:?}");
     }
 
     fn user_entry(time: u64) -> SurfaceEntry {
@@ -2165,7 +3333,7 @@ mod projection_tests {
                 id: MessageId("m".into()),
                 role: MessageRole::User,
                 content: vec![ContentBlock::Text("task".into())],
-                source: MessageSource::User,
+                source: MessageSource::user(),
             }),
             meta: None,
         }
@@ -2224,7 +3392,7 @@ mod projection_tests {
                     content: vec![ContentBlock::Text(text.into())],
                     is_error,
                 }],
-                source: MessageSource::User,
+                source: MessageSource::user(),
             }),
             meta: None,
         }
@@ -2258,7 +3426,7 @@ mod projection_tests {
                 id: MessageId("m".into()),
                 role: MessageRole::User,
                 content: vec![ContentBlock::Text(text.into())],
-                source: MessageSource::User,
+                source: MessageSource::user(),
             }),
             meta: None,
         }
@@ -2465,7 +3633,7 @@ mod projection_tests {
                     content: vec![ContentBlock::Text("out".into())],
                     is_error: false,
                 }],
-                source: MessageSource::User,
+                source: MessageSource::user(),
             }),
             meta: Some(SurfaceMeta {
                 turn: Some(1),
@@ -2479,6 +3647,92 @@ mod projection_tests {
         assert_eq!(out[0].tool_output.as_deref(), Some("out"));
         assert_eq!(out[0].turn, Some(1.0));
         assert_eq!(out[0].step, Some(2.0));
+    }
+
+    /// WI-265: a tool/result SurfaceEntry with arbitrary event data (the
+    /// presentation meta lives in `data.meta`, persisted by append_tool_result).
+    fn trace_tool_result_with_data(data: JsonValue, role: MessageRole) -> SurfaceEntry {
+        SurfaceEntry {
+            seq: 9,
+            time: 2_000,
+            event_type: "tool/result".into(),
+            data,
+            usage: None,
+            message: Some(KernelMessage {
+                id: MessageId("m".into()),
+                role,
+                content: vec![ContentBlock::ToolResult {
+                    call_id: CallId("c".into()),
+                    content: vec![ContentBlock::Text("out".into())],
+                    is_error: false,
+                }],
+                source: MessageSource::user(),
+            }),
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn trace_tool_result_surfaces_persisted_presentation_meta() {
+        let meta = serde_json::json!({
+            "ui": { "plugin": "starpaper", "resource": "ui/widgets/paper.html", "title": "Paper" }
+        });
+        // Both row-building sites: the user-role tool block loop and the generic
+        // block match (non-user role carrying a ToolResult block).
+        for role in [MessageRole::User, MessageRole::Assistant] {
+            let e = trace_tool_result_with_data(
+                JsonValue::Object(vec![("meta".into(), JsonValue::from_serde_json(meta.clone()))]),
+                role,
+            );
+            let out = project_trace(vec![e]);
+            assert_eq!(out[0].kind, "tool_result");
+            assert_eq!(out[0].meta, Some(meta.clone()), "role {role:?}");
+        }
+    }
+
+    #[test]
+    fn trace_tool_result_without_meta_keeps_json_shape() {
+        let out = project_trace(vec![trace_tool_result_with_data(JsonValue::Null, MessageRole::User)]);
+        assert_eq!(out[0].meta, None);
+        let json = serde_json::to_value(&out[0]).unwrap();
+        assert!(json.get("meta").is_none(), "absent meta must not appear in the JSON");
+    }
+
+    #[test]
+    fn trace_meta_is_opaque_and_only_from_tool_result_events() {
+        // Non-object meta passes through verbatim — the host never judges the
+        // shape; the renderer's metaUiWidgetSpec guards it.
+        let e = trace_tool_result_with_data(
+            JsonValue::Object(vec![("meta".into(), JsonValue::String("opaque".into()))]),
+            MessageRole::User,
+        );
+        assert_eq!(project_trace(vec![e])[0].meta, Some(serde_json::json!("opaque")));
+        // A stray data.meta on a non-tool/result event must not leak onto rows.
+        let mut a = trace_assistant(1_000, vec![ContentBlock::Text("hi".into())], None, None, None);
+        a.data = JsonValue::Object(vec![(
+            "meta".into(),
+            JsonValue::from_serde_json(serde_json::json!({ "ui": {} })),
+        )]);
+        assert!(project_trace(vec![a]).iter().all(|r| r.meta.is_none()));
+    }
+
+    #[test]
+    fn archive_compaction_marks_carry_no_meta() {
+        let mark = SurfaceEntry {
+            seq: 5,
+            time: 1_000,
+            event_type: "compaction/summary".into(),
+            data: JsonValue::Object(vec![
+                ("summary".into(), JsonValue::String("folded".into())),
+                ("meta".into(), JsonValue::from_serde_json(serde_json::json!({ "ui": {} }))),
+            ]),
+            usage: None,
+            message: None,
+            meta: None,
+        };
+        let (rows, compactions) = project_archive_trace(vec![mark], &HashMap::new());
+        assert_eq!(compactions, 1);
+        assert!(rows.iter().all(|r| r.meta.is_none()), "compaction marks never carry tool meta");
     }
 
     #[test]
@@ -2735,7 +3989,7 @@ mod projection_tests {
                     },
                 }),
                 meta: None,
-            data: JsonValue::Null,
+                data: JsonValue::Null,
             }
         }
 
@@ -2772,7 +4026,7 @@ mod projection_tests {
                 },
             }),
             meta: None,
-        data: JsonValue::Null,
+            data: JsonValue::Null,
         }];
         let out = project(entries);
         assert_eq!(out.len(), 2);
@@ -2981,7 +4235,7 @@ mod projection_tests {
                 usage: Some((10, 5)),
                 message: tool_call_message(),
                 meta: None,
-            data: JsonValue::Null,
+                data: JsonValue::Null,
             },
             end_entry(1_500),
         ];
@@ -3018,14 +4272,27 @@ impl HostRuntime {
                         )]),
                     )
                     .await;
+                    // Sandbox release: respect a folded danger-full-access (a
+                    // review-card preset that landed before this legacy
+                    // confirm) — Plan's allowed set covers it; otherwise the
+                    // conservative workspace-write release.
+                    let sandbox = if let Some(agent) =
+                        runtime.agent.registry().get(&SessionId(session_id.clone()))
+                    {
+                        match starriver_kernel::sandbox::effective_sandbox_mode(agent.session()) {
+                            Some(starriver_kernel::sandbox::SandboxMode::DangerFullAccess) => {
+                                "danger-full-access"
+                            }
+                            _ => "workspace-write",
+                        }
+                    } else {
+                        "workspace-write"
+                    };
                     let _ = append_session_event(
                         runtime,
                         &session_id,
                         "sandbox/mode",
-                        JsonValue::Object(vec![(
-                            "mode".into(),
-                            JsonValue::String("workspace-write".into()),
-                        )]),
+                        JsonValue::Object(vec![("mode".into(), JsonValue::String(sandbox.into()))]),
                     )
                     .await;
                 }
@@ -3081,7 +4348,7 @@ impl HostRuntime {
         result
     }
 
- /// Permission preset switch (permission-presets parity): append BOTH
+    /// Permission preset switch (permission-presets parity): append BOTH
     /// knob events — `sandbox/mode` and `approval/policy` — for the preset's
     /// (sandbox, approval) bundle. Presets are the only sanctioned way to
     /// select DangerFullAccess from a client; the high-risk confirmation gate
@@ -3125,6 +4392,15 @@ impl HostRuntime {
                     )]),
                 )
                 .await;
+                // WI-250: the switch supersedes a still-waiting ask — resolve
+                // it as Cancelled so the agent retries under the NEW policy
+                // (bypass re-runs allowed, manual re-asks) instead of the
+                // preset change dangling behind a decision the user has
+                // implicitly taken over. No pending request → no-op.
+                let _ = runtime
+                    .agent
+                    .approval_bridge
+                    .cancel_session_pending(&session_id);
                 Ok(())
             })
         })
@@ -3214,6 +4490,52 @@ impl HostRuntime {
         .unwrap_or_else(|_| serde_json::json!([])))
     }
 
+    /// WI-247: the session's pending approval, reconstructed from the audit
+    /// log (newest `approval/asked` without a paired `approval/decided`,
+    /// open turn only). This is the UI re-alignment face: a client that
+    /// missed the live `approvalRequested` relay (reconnect gap, session
+    /// switch, app reload) queries this instead of staying deaf while the
+    /// engine waits. The in-memory oneshot remains the only answering
+    /// channel — `approval.respond` still settles a reported-pending request
+    /// only when the bridge actually holds it; a stale report (the asker
+    /// process died) fails with `APPROVAL_NOT_PENDING` and the caller clears
+    /// its panel.
+    #[api_method("approval.pendingState", permissions = ["approval:respond"])]
+    pub fn approval_pending_state(&self, session_id: String) -> anyhow::Result<serde_json::Value> {
+        let inner = self.inner.clone();
+        let handle = self.runtime_handle.clone();
+        Ok(std::thread::spawn(move || {
+            handle.block_on(async {
+                let l = inner.lock().await;
+                let Some(ref runtime) = *l else {
+                    return serde_json::json!({ "pending": false });
+                };
+                let pending = match crate::sessions::session_events(runtime, &session_id).await {
+                    Ok(events) => starriver_agent_loop::approval::pending_approval_in(&events),
+                    Err(error) => {
+                        tracing::warn!(session = %session_id, %error, "pending approval unavailable");
+                        None
+                    }
+                };
+                match pending {
+                    Some(p) => serde_json::json!({
+                        "pending": true,
+                        "sessionId": session_id,
+                        "requestId": p.id,
+                        "toolName": p.tool_name,
+                        "arguments": p.arguments,
+                        "reason": p.reason,
+                        "callId": p.call_id,
+                        "askedAtMs": p.asked_at_ms,
+                    }),
+                    None => serde_json::json!({ "pending": false, "sessionId": session_id }),
+                }
+            })
+        })
+        .join()
+        .unwrap_or_else(|_| serde_json::json!({ "pending": false })))
+    }
+
     /// WI-16: revoke a remembered approval rule by id (appends
     /// `approval/rule-revoked`); the rule stops auto-approving immediately.
     #[api_method("approval.revokeRule", permissions = ["session:write"])]
@@ -3290,10 +4612,37 @@ mod delete_tests {
                 .expect("unknown id deletes cleanly");
         });
     }
+
+    /// WI-214: the trace-epoch map (shared with plugin_kernel's
+    /// `TraceSnapContext.epochs` via `Arc::clone`) must not retain an entry for
+    /// a deleted session — otherwise a long-running daemon accumulates one
+    /// entry per session id forever (a slow unbounded leak).
+    #[test]
+    fn delete_session_reclaims_trace_epoch_entry() {
+        with_temp_home(|_home| {
+            let host = HostRuntime::new(None).expect("host boots");
+            host.bump_trace_epoch("wi214-gone");
+            host.bump_trace_epoch("wi214-live");
+            assert_eq!(host.trace_epoch("wi214-gone"), 1);
+            host.delete_session("wi214-gone".into())
+                .expect("delete succeeds (idempotent even if never materialized)");
+            assert_eq!(
+                host.trace_epoch("wi214-gone"),
+                0,
+                "deleted session's epoch entry must be reclaimed"
+            );
+            assert_eq!(
+                host.trace_epoch("wi214-live"),
+                1,
+                "an unrelated session's epoch entry must survive"
+            );
+        });
+    }
 }
 
 impl crate::HostRuntime {
-    /// 当前投影世代（开放回合快照流）：客户端 epoch 与此不一致即全量重拉。
+    /// Current projection generation (open-turn snapshot stream): a client
+    /// epoch that differs from this triggers a full re-pull.
     pub fn trace_epoch(&self, session_id: &str) -> u64 {
         *self
             .trace_epochs
@@ -3303,13 +4652,10 @@ impl crate::HostRuntime {
             .unwrap_or(&0)
     }
 
-    /// compaction/fork/回滚后递增（手动 compact 路径；运行中自动压缩由
-    /// 中继在见到 Compaction 事件时递增）。
+    /// Incremented after compaction/fork/rollback (the manual compact path;
+    /// in-run auto-compaction is bumped by the relay on a Compaction event).
     pub fn bump_trace_epoch(&self, session_id: &str) {
-        let mut map = self
-            .trace_epochs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.trace_epochs.lock().unwrap_or_else(|e| e.into_inner());
         let next = map.get(session_id).copied().unwrap_or(0) + 1;
         map.insert(session_id.to_string(), next);
     }
@@ -3331,8 +4677,9 @@ mod trace_snapshot_tests {
         }
     }
 
-    /// 切片语义：从最后一条 user/message（含）切起；其后的 request/header
-    /// 一并纳入（回合头随回合走）；turn_index = 之前的 user 条数。
+    /// Slice semantics: cut from the last user/message (inclusive); the
+    /// request/header after it is included (the turn header rides the turn);
+    /// turn_index = the count of preceding user entries.
     #[test]
     fn open_turn_slice_cuts_at_last_user_message_and_counts_turns() {
         let entries = vec![
@@ -3350,10 +4697,88 @@ mod trace_snapshot_tests {
         assert_eq!(slice[2].seq, 6);
     }
 
-    /// 无 user 条目（回合未开始/仅注入）→ 无快照。
+    /// No user entry (turn not started / injection only) → no snapshot.
     #[test]
     fn open_turn_slice_without_user_message_is_none() {
         let entries = vec![entry("request/header", 1), entry("context/message", 2)];
         assert!(open_turn_slice(entries).is_none());
+    }
+}
+
+// Multimodal user input projects as ONE row per view (2026-11-13 phantom-turn
+// fix): text + image attachments merge into a single user row, because both
+// frontend views anchor a turn on every user row.
+#[cfg(test)]
+mod multimodal_user_row_tests {
+    use super::*;
+
+    fn user_entry(seq: u64, content_json: &str) -> SurfaceEntry {
+        let data = JsonValue::from_json_str(&format!(
+            r#"{{"id":"m{seq}","role":"user","source":{{"kind":"user"}},"content":{content_json}}}"#
+        ))
+        .expect("message json");
+        let message = KernelMessage::from_json(data).expect("decode message");
+        SurfaceEntry {
+            seq,
+            time: seq * 1000,
+            event_type: "user/message".into(),
+            data: JsonValue::Null,
+            usage: None,
+            message: Some(message),
+            meta: None,
+        }
+    }
+
+    fn entry(event_type: &str, seq: u64) -> SurfaceEntry {
+        SurfaceEntry {
+            seq,
+            time: seq * 1000,
+            event_type: event_type.into(),
+            data: JsonValue::Null,
+            usage: None,
+            message: None,
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn chat_projection_merges_text_and_image_into_one_user_row() {
+        let e = user_entry(
+            9,
+            r#"[{"type":"text","text":"看看这个截图"},{"type":"image","attachment":{"fileId":"sha256:abc","mediaType":"image/webp"}}]"#,
+        );
+        let rows = display_pieces("user", &e.message.as_ref().unwrap().content, e.time);
+        assert_eq!(rows.len(), 1, "text + image must be one display row");
+        assert_eq!(rows[0].role, "user");
+        assert!(rows[0].content.starts_with("看看这个截图"));
+        assert!(rows[0].content.contains("![图片 image/webp](sha256:abc)"));
+    }
+
+    #[test]
+    fn trace_projection_merges_text_and_image_into_one_user_row() {
+        let e = user_entry(
+            9,
+            r#"[{"type":"text","text":"看看这个截图"},{"type":"image","attachment":{"fileId":"sha256:abc","mediaType":"image/webp"}}]"#,
+        );
+        let rows = project_trace_entries(vec![e], &HashMap::new());
+        let user_rows: Vec<_> = rows.iter().filter(|r| r.kind == "user").collect();
+        assert_eq!(user_rows.len(), 1, "one user row anchors exactly one turn");
+        assert!(user_rows[0].text.starts_with("看看这个截图"));
+        assert!(user_rows[0].text.contains("![图片 image/webp](sha256:abc)"));
+    }
+
+    #[test]
+    fn tool_result_feedback_rows_are_not_user_rows() {
+        // The kernel feeds tool results back as user-role messages; they carry
+        // ToolResult blocks only and must keep their tool rows (never anchor a
+        // turn, never render as user prose).
+        let e = user_entry(
+            12,
+            r#"[{"type":"tool-result","toolCallId":"c1","content":[{"type":"text","text":"out"}],"isError":false}]"#,
+        );
+        let rows = display_pieces("user", &e.message.as_ref().unwrap().content, e.time);
+        assert!(rows.iter().all(|r| r.role == "tool"), "no user prose row");
+        let rows = project_trace_entries(vec![e], &HashMap::new());
+        assert!(rows.iter().all(|r| r.kind != "user"), "no user trace row");
     }
 }
