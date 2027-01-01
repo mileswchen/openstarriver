@@ -12822,8 +12822,9 @@ export function UiLockGate() {
  *  Edits only update the local draft; clicking OK persists only after validation passes, and dispatches
  *  UI_LOCK_APPLY_EVENT so useUiLock re-decides immediately (locks at once if currently inside the lock window,
  *  otherwise locks on entering the window per the schedule). Invalid/identical times show an inline error and are not persisted;
- *  Esc / the close button discards the draft. Lives in the UiLockDialog opened by the sidebar bottom-left lock button. */
-export function UiLockScheduleSection() {
+ *  Esc / the close button discards the draft. On successful confirm, `onConfirmed` fires (the dialog passes its onClose,
+ *  so OK closes the window); on validation failure the dialog stays open. Lives in the UiLockDialog opened by the sidebar bottom-left lock button. */
+export function UiLockScheduleSection({ onConfirmed }: { onConfirmed?: () => void } = {}) {
   const { t } = useI18n();
   const [schedule, setSchedule] = useState<UiLockSchedule>(() => {
     const s = loadUiLockSchedule();
@@ -12846,6 +12847,7 @@ export function UiLockScheduleSection() {
     setErrKey(null);
     saveUiLockSchedule(schedule);
     window.dispatchEvent(new CustomEvent(UI_LOCK_APPLY_EVENT));
+    onConfirmed?.(); // 保存成功 → 关闭对话框（校验失败走上面的 return，保持打开）
   };
 
   return (
@@ -14235,8 +14237,8 @@ function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
 }
 
 /** Scheduled-lock config dialog: opened by the sidebar bottom-left lock button (a standalone entry, no longer a settings regular tab).
- *  macOS sheet look: 15px/600 title + hairline divider, Esc or ✕ closes (discards the draft). */
-function UiLockDialog({ onClose }: { onClose: () => void }) {
+ *  macOS sheet look: 15px/600 title + hairline divider, Esc or ✕ closes (discards the draft); OK persists and closes. */
+export function UiLockDialog({ onClose }: { onClose: () => void }) {
   const { t } = useI18n();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -14256,7 +14258,7 @@ function UiLockDialog({ onClose }: { onClose: () => void }) {
           </h3>
           <button type="button" className="ui-lock-close" onClick={onClose} aria-label={t('settings.close')}>✕</button>
         </div>
-        <UiLockScheduleSection />
+        <UiLockScheduleSection onConfirmed={onClose} />
       </div>
     </div>
   );

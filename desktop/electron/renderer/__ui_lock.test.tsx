@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { I18nProvider } from './i18n';
-import { UiLockGate, UiLockScheduleSection } from './app';
+import { UiLockDialog, UiLockGate, UiLockScheduleSection } from './app';
 import {
   DEFAULT_UI_LOCK_SCHEDULE, LOCK_CODE_LENGTH, LOCK_TICK_MS, UI_LOCK_APPLY_EVENT, UI_LOCK_CHARSET,
   UI_LOCK_STORAGE_KEY, UI_LOCK_UNLOCKED_KEY,
@@ -155,6 +155,31 @@ describe('UiLockScheduleSection — 设置分区', () => {
     fireEvent.click(screen.getByRole('button', { name: /Done|确定/ }));
     expect(screen.getByTestId('ui-lock-error').textContent).not.toBe('');
     // Invalid changes are not persisted
+    expect(readStore()).toEqual({ enabled: true, start: '22:00', end: '06:00' });
+  });
+});
+
+describe('UiLockDialog — 设置对话框', () => {
+  it('有效确认：持久化后调用 onClose 关闭窗口（回归：点确定窗口不关闭）', () => {
+    store({ enabled: true, start: '22:00', end: '06:00' });
+    const onClose = vi.fn();
+    render(<I18nProvider><UiLockDialog onClose={onClose} /></I18nProvider>);
+
+    fireEvent.change(screen.getByLabelText('ui-lock-start'), { target: { value: '23:00' } });
+    fireEvent.click(screen.getByRole('button', { name: /Done|确定/ }));
+    expect(readStore()).toEqual({ enabled: true, start: '23:00', end: '06:00' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('无效时间（start===end）：点确定不关闭窗口，行内报错且不落库', () => {
+    store({ enabled: true, start: '22:00', end: '06:00' });
+    const onClose = vi.fn();
+    render(<I18nProvider><UiLockDialog onClose={onClose} /></I18nProvider>);
+
+    fireEvent.change(screen.getByLabelText('ui-lock-end'), { target: { value: '22:00' } });
+    fireEvent.click(screen.getByRole('button', { name: /Done|确定/ }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId('ui-lock-error').textContent).not.toBe('');
     expect(readStore()).toEqual({ enabled: true, start: '22:00', end: '06:00' });
   });
 });
